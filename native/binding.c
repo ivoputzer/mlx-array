@@ -272,6 +272,44 @@ static bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr,
   return true;
 }
 
+static bool ExtractRawInt32Array(napi_env env, napi_value val, const int **out_ptr, size_t *out_len) {
+  napi_typedarray_type ta_type;
+  size_t len = 0;
+  void *data = NULL;
+  size_t byte_offset = 0;
+  if (napi_get_typedarray_info(env, val, &ta_type, &len, &data, NULL, &byte_offset) != napi_ok ||
+      ta_type != napi_int32_array) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Expected an Int32Array argument");
+    return false;
+  }
+  *out_ptr = len > 0 ? (const int *)((const char *)data + byte_offset) : NULL;
+  *out_len = len;
+  return true;
+}
+
+static napi_value WrapVectorArrayToJS(napi_env env, mlx_vector_array vec) {
+  size_t count = mlx_vector_array_size(vec);
+  napi_value js_arr;
+  napi_create_array_with_length(env, count, &js_arr);
+
+  for (size_t i = 0; i < count; i++) {
+    mlx_array item = mlx_array_new();
+    if (mlx_vector_array_get(&item, vec, i) != 0 || item.ctx == NULL) {
+      mlx_vector_array_free(vec);
+      return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to extract element from MLX array vector");
+    }
+    napi_value wrapped = WrapMLXArray(env, item);
+    if (wrapped == NULL) {
+      mlx_vector_array_free(vec);
+      return NULL;
+    }
+    napi_set_element(env, js_arr, (uint32_t)i, wrapped);
+  }
+
+  mlx_vector_array_free(vec);
+  return js_arr;
+}
+
 static napi_value CastAndWrapIfNeeded(napi_env env, mlx_array arr, mlx_dtype target_dtype) {
   if (arr.ctx == NULL || tls_has_error) {
     return WrapMLXArray(env, arr);
@@ -1114,6 +1152,398 @@ static napi_value Export_ToTypedArray(napi_env env, napi_callback_info info) {
 }
 
 // ============================================================================
+// 7. MILESTONE 4 EXPORTS: ZERO-COPY SHAPE, VIEW & INDEXING OPERATIONS
+// ============================================================================
+
+static napi_value Export_Reshape(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  const int *shape = NULL;
+  size_t shape_len = 0;
+  if (!ExtractRawInt32Array(env, args[1], &shape, &shape_len)) return NULL;
+
+  int dummy = 0;
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_reshape(&out, arr, shape_len > 0 ? shape : &dummy, shape_len, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Flatten(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  int32_t start_axis = 0;
+  int32_t end_axis = -1;
+  if (napi_get_value_int32(env, args[1], &start_axis) != napi_ok ||
+      napi_get_value_int32(env, args[2], &end_axis) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "flatten requires integer startAxis and endAxis");
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_flatten(&out, arr, (int)start_axis, (int)end_axis, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Squeeze(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_squeeze(&out, arr, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    const int *axes = NULL;
+    size_t axes_len = 0;
+    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
+    int dummy = 0;
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_squeeze_axes(&out, arr, axes_len > 0 ? axes : &dummy, axes_len, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_ExpandDims(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  const int *axes = NULL;
+  size_t axes_len = 0;
+  if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len) || axes_len == 0) {
+    if (axes_len == 0) ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "expandDims requires at least one axis");
+    return NULL;
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_expand_dims_axes(&out, arr, axes, axes_len, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Transpose(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_transpose(&out, arr, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    const int *axes = NULL;
+    size_t axes_len = 0;
+    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
+    int dummy = 0;
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_transpose_axes(&out, arr, axes_len > 0 ? axes : &dummy, axes_len, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_BroadcastTo(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  const int *shape = NULL;
+  int ndim = 0;
+  if (!ExtractShapeInt32(env, args[1], &shape, &ndim, NULL)) return NULL;
+
+  int dummy = 0;
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_broadcast_to(&out, arr, ndim > 0 ? shape : &dummy, (size_t)ndim, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Contiguous(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!GetArgs(env, info, 1, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_contiguous(&out, arr, false, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Slice(napi_env env, napi_callback_info info) {
+  napi_value args[4];
+  if (!GetArgs(env, info, 4, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  const int *start = NULL;
+  const int *stop = NULL;
+  const int *strides = NULL;
+  size_t n_start = 0, n_stop = 0, n_strides = 0;
+  if (!ExtractRawInt32Array(env, args[1], &start, &n_start)) return NULL;
+  if (!ExtractRawInt32Array(env, args[2], &stop, &n_stop)) return NULL;
+  if (!ExtractRawInt32Array(env, args[3], &strides, &n_strides)) return NULL;
+
+  int dummy = 0;
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_slice(
+    &out,
+    arr,
+    n_start > 0 ? start : &dummy,
+    n_start,
+    n_stop > 0 ? stop : &dummy,
+    n_stop,
+    n_strides > 0 ? strides : &dummy,
+    n_strides,
+    g_gpu_stream
+  );
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Take(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  mlx_array indices;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+  if (!ExtractMLXArray(env, args[1], &indices)) return NULL;
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[2], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_take(&out, arr, indices, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    int32_t axis = 0;
+    if (napi_get_value_int32(env, args[2], &axis) != napi_ok) {
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "take axis must be an integer");
+    }
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_take_axis(&out, arr, indices, (int)axis, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Concat(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_vector_array vec = { NULL };
+  uint32_t len = 0;
+  if (!ExtractVectorArrayFromJS(env, args[0], &vec, &len)) return NULL;
+  if (len == 0) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "concat requires a non-empty array of MLXArrays");
+  }
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_concatenate(&out, vec, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    int32_t axis = 0;
+    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
+      mlx_vector_array_free(vec);
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "concat axis must be an integer");
+    }
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_concatenate_axis(&out, vec, (int)axis, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  mlx_vector_array_free(vec);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Stack(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_vector_array vec = { NULL };
+  uint32_t len = 0;
+  if (!ExtractVectorArrayFromJS(env, args[0], &vec, &len)) return NULL;
+  if (len == 0) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "stack requires a non-empty array of MLXArrays");
+  }
+
+  int32_t axis = 0;
+  if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
+    mlx_vector_array_free(vec);
+    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "stack axis must be an integer");
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_stack_axis(&out, vec, (int)axis, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  mlx_vector_array_free(vec);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_SplitEqual(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  int32_t num_splits = 0;
+  int32_t axis = 0;
+  if (napi_get_value_int32(env, args[1], &num_splits) != napi_ok ||
+      napi_get_value_int32(env, args[2], &axis) != napi_ok ||
+      num_splits <= 0) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "split requires positive integer sections and integer axis");
+  }
+
+  mlx_vector_array res_vec = mlx_vector_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_split(&res_vec, arr, (int)num_splits, (int)axis, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    mlx_vector_array_free(res_vec);
+    return NULL;
+  }
+  return WrapVectorArrayToJS(env, res_vec);
+}
+
+static napi_value Export_SplitSections(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  const int *indices = NULL;
+  size_t indices_len = 0;
+  if (!ExtractRawInt32Array(env, args[1], &indices, &indices_len)) return NULL;
+
+  int32_t axis = 0;
+  if (napi_get_value_int32(env, args[2], &axis) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "split axis must be an integer");
+  }
+
+  int dummy = 0;
+  mlx_vector_array res_vec = mlx_vector_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_split_sections(&res_vec, arr, indices_len > 0 ? indices : &dummy, indices_len, (int)axis, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    mlx_vector_array_free(res_vec);
+    return NULL;
+  }
+  return WrapVectorArrayToJS(env, res_vec);
+}
+
+// ============================================================================
 // 6. MODULE INITIALIZATION (STRICTLY LAZY — NO METAL CALLS, NO CHDIR)
 // ============================================================================
 
@@ -1166,7 +1596,21 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("evalSync", Export_EvalSync),
     MLX_METHOD("evalAsync", Export_EvalAsync),
     MLX_METHOD("astype", Export_Astype),
-    MLX_METHOD("toTypedArray", Export_ToTypedArray)
+    MLX_METHOD("toTypedArray", Export_ToTypedArray),
+
+    MLX_METHOD("reshape", Export_Reshape),
+    MLX_METHOD("flatten", Export_Flatten),
+    MLX_METHOD("squeeze", Export_Squeeze),
+    MLX_METHOD("expandDims", Export_ExpandDims),
+    MLX_METHOD("transpose", Export_Transpose),
+    MLX_METHOD("broadcastTo", Export_BroadcastTo),
+    MLX_METHOD("contiguous", Export_Contiguous),
+    MLX_METHOD("slice", Export_Slice),
+    MLX_METHOD("take", Export_Take),
+    MLX_METHOD("concat", Export_Concat),
+    MLX_METHOD("stack", Export_Stack),
+    MLX_METHOD("splitEqual", Export_SplitEqual),
+    MLX_METHOD("splitSections", Export_SplitSections)
   };
 
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

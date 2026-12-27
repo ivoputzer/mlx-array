@@ -18,6 +18,20 @@ export {
   eye
 } from './lib/create.js'
 export {
+  reshape,
+  flatten,
+  squeeze,
+  expandDims,
+  transpose,
+  broadcastTo,
+  contiguous,
+  slice,
+  take,
+  concat,
+  stack,
+  split
+} from './lib/ops.js'
+export {
   isMetalAvailable,
   deviceInfo,
   memorySnapshot,

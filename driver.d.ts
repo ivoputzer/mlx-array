@@ -64,6 +64,29 @@ export interface MLXDriver {
     | Uint16Array
     | Uint8Array
     | BigInt64Array
+
+  reshape (handle: NativeArrayHandle, shape: Int32Array): NativeArrayHandle
+  flatten (handle: NativeArrayHandle, startAxis: number, endAxis: number): NativeArrayHandle
+  squeeze (handle: NativeArrayHandle, axes: Int32Array | null): NativeArrayHandle
+  expandDims (handle: NativeArrayHandle, axes: Int32Array): NativeArrayHandle
+  transpose (handle: NativeArrayHandle, axes: Int32Array | null): NativeArrayHandle
+  broadcastTo (handle: NativeArrayHandle, shape: Int32Array): NativeArrayHandle
+  contiguous (handle: NativeArrayHandle): NativeArrayHandle
+  slice (
+    handle: NativeArrayHandle,
+    start: Int32Array,
+    stop: Int32Array,
+    strides: Int32Array
+  ): NativeArrayHandle
+  take (
+    handle: NativeArrayHandle,
+    indicesHandle: NativeArrayHandle,
+    axis: number | null
+  ): NativeArrayHandle
+  concat (handles: NativeArrayHandle[], axis: number | null): NativeArrayHandle
+  stack (handles: NativeArrayHandle[], axis: number): NativeArrayHandle
+  splitEqual (handle: NativeArrayHandle, numSplits: number, axis: number): NativeArrayHandle[]
+  splitSections (handle: NativeArrayHandle, indices: Int32Array, axis: number): NativeArrayHandle[]
 }
 
 declare const driver: MLXDriver

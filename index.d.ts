@@ -39,6 +39,10 @@ export interface DTypeOptions {
   dtype?: DTypeName
 }
 
+export interface AxisOption {
+  axis?: number | null
+}
+
 export interface EvalAsyncOptions {
   signal?: AbortSignal
 }
@@ -69,7 +73,28 @@ export declare class MLXArray extends MLXResource {
   readonly size: number
   readonly itemsize: number
   readonly nbytes: number
+  readonly T: MLXArray
   astype (targetDtype: DTypeName): MLXArray
+  reshape (shape: readonly number[] | Int32Array): MLXArray
+  flatten (startAxis?: number, endAxis?: number): MLXArray
+  squeeze (axes?: number | readonly number[] | Int32Array | null): MLXArray
+  expandDims (axes: number | readonly number[] | Int32Array): MLXArray
+  transpose (axes?: readonly number[] | Int32Array | null): MLXArray
+  broadcastTo (shape: readonly number[] | Int32Array): MLXArray
+  contiguous (): MLXArray
+  slice (
+    start: readonly number[] | Int32Array,
+    stop: readonly number[] | Int32Array,
+    strides?: readonly number[] | Int32Array
+  ): MLXArray
+  take (
+    indices: MLXArray | Int32Array | readonly number[] | number,
+    options?: AxisOption | number
+  ): MLXArray
+  split (
+    indicesOrSections: number | readonly number[] | Int32Array,
+    options?: AxisOption | number
+  ): MLXArray[]
   toTypedArray (): ReadbackTypedArray
   toFloat32Array (): Float32Array
   item (): number | boolean | bigint
@@ -78,6 +103,32 @@ export declare class MLXArray extends MLXResource {
 }
 
 export declare function astype (a: MLXArray, targetDtype: DTypeName): MLXArray
+export declare function reshape (a: MLXArray, shape: readonly number[] | Int32Array): MLXArray
+export declare function flatten (a: MLXArray, startAxis?: number, endAxis?: number): MLXArray
+export declare function squeeze (a: MLXArray, axes?: number | readonly number[] | Int32Array | null): MLXArray
+export declare function expandDims (a: MLXArray, axes: number | readonly number[] | Int32Array): MLXArray
+export declare function transpose (a: MLXArray, axes?: readonly number[] | Int32Array | null): MLXArray
+export declare function broadcastTo (a: MLXArray, shape: readonly number[] | Int32Array): MLXArray
+export declare function contiguous (a: MLXArray): MLXArray
+export declare function slice (
+  a: MLXArray,
+  start: readonly number[] | Int32Array,
+  stop: readonly number[] | Int32Array,
+  strides?: readonly number[] | Int32Array
+): MLXArray
+export declare function take (
+  a: MLXArray,
+  indices: MLXArray | Int32Array | readonly number[] | number,
+  options?: AxisOption | number
+): MLXArray
+export declare function concat (arrays: readonly MLXArray[], options?: AxisOption | number): MLXArray
+export declare function stack (arrays: readonly MLXArray[], options?: AxisOption | number): MLXArray
+export declare function split (
+  a: MLXArray,
+  indicesOrSections: number | readonly number[] | Int32Array,
+  options?: AxisOption | number
+): MLXArray[]
+
 export declare function evalSync (...arrays: Array<MLXArray | MLXArray[]>): void
 export declare function evalAsync (
   ...args: Array<MLXArray | MLXArray[] | EvalAsyncOptions>
