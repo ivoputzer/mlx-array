@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, readdirSync, rmSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -7,6 +8,10 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const buildDir = path.join(rootDir, '.build')
 const nodeIncludeDir = path.join(process.execPath, '..', '..', 'include', 'node')
 const cmakeOnly = process.argv.includes('--cmake-only')
+
+const parsedParallel = Number(process.env.CMAKE_BUILD_PARALLEL_LEVEL)
+const jobs = (Number.isInteger(parsedParallel) && parsedParallel > 0 ? parsedParallel : 0) ||
+  (process.env.CI ? 2 : Math.max(1, os.availableParallelism() - 1))
 
 const FETCHCONTENT_DEPS = [
   ['FETCHCONTENT_SOURCE_DIR_MLX_C', 'mlx_c-src'],
@@ -42,6 +47,18 @@ function resolveBuildEnv () {
     }
   }
   return env
+}
+
+function cleanRestoredDepsArtifacts ({ removeBuildDirs = false } = {}) {
+  const localDepsDir = path.join(buildDir, '_deps')
+  if (!existsSync(localDepsDir)) return
+
+  for (const entry of readdirSync(localDepsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    if (entry.name.endsWith('-subbuild') || (removeBuildDirs && entry.name.endsWith('-build'))) {
+      rmSync(path.join(localDepsDir, entry.name), { recursive: true, force: true })
+    }
+  }
 }
 
 function collectCandidateDepsDirs (env) {
@@ -117,29 +134,65 @@ function findMetallib (dir) {
 }
 
 const env = resolveBuildEnv()
+const isFreshConfigure = !existsSync(path.join(buildDir, 'CMakeCache.txt'))
 
-if (!existsSync(path.join(buildDir, 'CMakeCache.txt')) || cmakeOnly) {
+if (isFreshConfigure || cmakeOnly) {
+  const generatorArgs = []
+  const launcherArgs = []
+
+  if (isFreshConfigure) {
+    cleanRestoredDepsArtifacts({ removeBuildDirs: false })
+
+    const ninjaProbe = spawnSync('ninja', ['--version'], { stdio: 'ignore', env })
+    if (ninjaProbe.status === 0) {
+      generatorArgs.push('-G', 'Ninja')
+    }
+
+    if (env.CMAKE_C_COMPILER_LAUNCHER) {
+      launcherArgs.push(`-DCMAKE_C_COMPILER_LAUNCHER=${env.CMAKE_C_COMPILER_LAUNCHER}`)
+    }
+    if (env.CMAKE_CXX_COMPILER_LAUNCHER) {
+      launcherArgs.push(`-DCMAKE_CXX_COMPILER_LAUNCHER=${env.CMAKE_CXX_COMPILER_LAUNCHER}`)
+    }
+  }
+
   const fetchContentArgs = resolveCachedFetchContentArgs(env)
-  execFileSync(
-    'cmake',
-    [
-      '-S',
-      rootDir,
-      '-B',
-      buildDir,
-      '-DCMAKE_BUILD_TYPE=Release',
-      `-DNODE_INCLUDE_DIR=${nodeIncludeDir}`,
-      ...fetchContentArgs
-    ],
-    { cwd: rootDir, stdio: 'inherit', env }
-  )
+  const configureArgs = [
+    '-S',
+    rootDir,
+    '-B',
+    buildDir,
+    ...generatorArgs,
+    '-DCMAKE_BUILD_TYPE=Release',
+    `-DNODE_INCLUDE_DIR=${nodeIncludeDir}`,
+    ...launcherArgs,
+    ...fetchContentArgs
+  ]
+
+  try {
+    execFileSync('cmake', configureArgs, { cwd: rootDir, stdio: 'inherit', env })
+  } catch (err) {
+    if (!isFreshConfigure || !existsSync(path.join(buildDir, '_deps'))) {
+      throw err
+    }
+    // Recover cleanly if a restored .build/_deps/*-build cache had incompatible CMake artifacts
+    cleanRestoredDepsArtifacts({ removeBuildDirs: true })
+    rmSync(path.join(buildDir, 'CMakeCache.txt'), { force: true })
+    rmSync(path.join(buildDir, 'CMakeFiles'), { recursive: true, force: true })
+    rmSync(path.join(buildDir, 'build.ninja'), { force: true })
+    execFileSync('cmake', configureArgs, { cwd: rootDir, stdio: 'inherit', env })
+  }
 }
 
-execFileSync('cmake', ['--build', buildDir, '--config', 'Release', '--parallel'], {
-  cwd: rootDir,
-  stdio: 'inherit',
-  env
-})
+execFileSync(
+  'cmake',
+  ['--build', buildDir, '--config', 'Release', '--parallel', String(jobs)],
+  {
+    cwd: rootDir,
+    stdio: 'inherit',
+    env
+  }
+)
 
 if (!cmakeOnly) {
   const builtAddon = path.join(buildDir, 'mlx.node')

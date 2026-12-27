@@ -59,6 +59,7 @@
     "build": "node scripts/build.js",
     "setup:lite": "gh release download edge --pattern \"mlx.node\" --pattern \"default.metallib\" --clobber",
     "lint": "eslint",
+    "typecheck": "npx --yes --package=typescript tsc --noEmit -p test/types/tsconfig.json",
     "test:unit": "node --test \"test/unit/**/*.test.js\"",
     "test:native": "node --test \"test/native/**/*.test.js\"",
     "test": "node --test \"test/unit/**/*.test.js\" \"test/native/**/*.test.js\"",
