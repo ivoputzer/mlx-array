@@ -39,6 +39,20 @@ export interface DTypeOptions {
   dtype?: DTypeName
 }
 
+export interface EvalAsyncOptions {
+  signal?: AbortSignal
+}
+
+export type ReadbackTypedArray =
+  | Float32Array
+  | Int32Array
+  | Int16Array
+  | Int8Array
+  | Uint32Array
+  | Uint16Array
+  | Uint8Array
+  | BigInt64Array
+
 export declare class MLXResource {
   constructor (ref: object)
   readonly ref: object | null
@@ -55,8 +69,19 @@ export declare class MLXArray extends MLXResource {
   readonly size: number
   readonly itemsize: number
   readonly nbytes: number
+  astype (targetDtype: DTypeName): MLXArray
+  toTypedArray (): ReadbackTypedArray
+  toFloat32Array (): Float32Array
+  item (): number | boolean | bigint
+  toArray (): unknown
   toString (): string
 }
+
+export declare function astype (a: MLXArray, targetDtype: DTypeName): MLXArray
+export declare function evalSync (...arrays: Array<MLXArray | MLXArray[]>): void
+export declare function evalAsync (
+  ...args: Array<MLXArray | MLXArray[] | EvalAsyncOptions>
+): Promise<void>
 
 export declare function isMLXArray (value: unknown): value is MLXArray
 export declare function tidy<T> (fn: () => T): T

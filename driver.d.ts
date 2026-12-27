@@ -49,6 +49,21 @@ export interface MLXDriver {
   arange (start: number, stop: number, step: number, dtypeCode: number): NativeArrayHandle
   linspace (start: number, stop: number, num: number, dtypeCode: number): NativeArrayHandle
   eye (n: number, m: number, k: number, dtypeCode: number): NativeArrayHandle
+
+  evalSync (handles: NativeArrayHandle[]): void
+  evalAsync (handles: NativeArrayHandle[], callback: (err: Error | null) => void): void
+  astype (handle: NativeArrayHandle, targetDtypeCode: number): NativeArrayHandle
+  toTypedArray (
+    handle: NativeArrayHandle
+  ):
+    | Float32Array
+    | Int32Array
+    | Int16Array
+    | Int8Array
+    | Uint32Array
+    | Uint16Array
+    | Uint8Array
+    | BigInt64Array
 }
 
 declare const driver: MLXDriver

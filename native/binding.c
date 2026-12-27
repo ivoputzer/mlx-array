@@ -30,6 +30,7 @@ static _Thread_local char tls_mlx_error[1024];
 static _Thread_local bool tls_has_error = false;
 
 static pthread_once_t g_metal_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_eval_mutex = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_cache_limit = 0;
 static mlx_stream g_gpu_stream = { NULL };
 
@@ -87,7 +88,10 @@ static void InitMetalRuntimeOnce(void) {
     g_cache_limit = initial_limit;
   }
 
-  g_gpu_stream = mlx_default_gpu_stream_new();
+  mlx_device gpu_dev = mlx_device_new_type(MLX_GPU, 0);
+  g_gpu_stream = mlx_stream_new_thread_unsafe(gpu_dev);
+  mlx_set_default_stream(g_gpu_stream);
+  mlx_device_free(gpu_dev);
 }
 
 static bool EnsureMetalReady(napi_env env) {
@@ -788,6 +792,328 @@ static napi_value Export_Eye(napi_env env, napi_callback_info info) {
 }
 
 // ============================================================================
+// 6. MILESTONE 3 EXPORTS: SYNC/ASYNC EVALUATION, ASTYPE & CONTIGUOUS READBACK
+// ============================================================================
+
+static int EvalVectorSafe(const mlx_vector_array vec, char *err_buf, size_t err_buf_len) {
+  ResetMLXError();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_async_eval(vec);
+  bool had_err = tls_has_error;
+  if (status != 0 || had_err) {
+    if (err_buf != NULL && err_buf_len > 0) {
+      snprintf(err_buf, err_buf_len, "%s", tls_mlx_error[0] != '\0' ? tls_mlx_error : "MLX evaluation failed");
+    }
+    ResetMLXError();
+    pthread_mutex_unlock(&g_eval_mutex);
+    return status != 0 ? status : 1;
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  size_t count = mlx_vector_array_size(vec);
+  for (size_t i = 0; i < count; i++) {
+    mlx_array item = mlx_array_new();
+    if (mlx_vector_array_get(&item, vec, i) == 0 && item.ctx != NULL) {
+      int ws = _mlx_array_wait(item);
+      mlx_array_free(item);
+      if (ws != 0 || tls_has_error) {
+        if (err_buf != NULL && err_buf_len > 0) {
+          snprintf(err_buf, err_buf_len, "%s", tls_mlx_error[0] != '\0' ? tls_mlx_error : "MLX GPU wait failed");
+        }
+        ResetMLXError();
+        return ws != 0 ? ws : 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static int EvalSingleSafe(mlx_array arr, char *err_buf, size_t err_buf_len) {
+  mlx_vector_array vec = mlx_vector_array_new_value(arr);
+  int status = EvalVectorSafe(vec, err_buf, err_buf_len);
+  mlx_vector_array_free(vec);
+  return status;
+}
+
+static bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array *out_vec, uint32_t *out_len) {
+  bool is_arr = false;
+  if (napi_is_array(env, js_arr, &is_arr) != napi_ok || !is_arr) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Expected an array of MLXArray handles");
+    return false;
+  }
+
+  uint32_t len = 0;
+  napi_get_array_length(env, js_arr, &len);
+  *out_len = len;
+  if (len == 0) {
+    *out_vec = (mlx_vector_array){ NULL };
+    return true;
+  }
+
+  mlx_vector_array vec = mlx_vector_array_new();
+  for (uint32_t i = 0; i < len; i++) {
+    napi_value elem;
+    napi_get_element(env, js_arr, i, &elem);
+    mlx_array arr;
+    if (!ExtractMLXArray(env, elem, &arr)) {
+      mlx_vector_array_free(vec);
+      return false;
+    }
+    if (mlx_vector_array_append_value(vec, arr) != 0) {
+      mlx_vector_array_free(vec);
+      ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to append MLXArray handle to evaluation vector");
+      return false;
+    }
+  }
+
+  *out_vec = vec;
+  return true;
+}
+
+static napi_value Export_EvalSync(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!GetArgs(env, info, 1, args)) return NULL;
+
+  mlx_vector_array vec = { NULL };
+  uint32_t len = 0;
+  if (!ExtractVectorArrayFromJS(env, args[0], &vec, &len)) return NULL;
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  if (len == 0) return undef;
+
+  if (!EnsureMetalReady(env)) {
+    mlx_vector_array_free(vec);
+    return NULL;
+  }
+
+  char err_msg[1024] = { 0 };
+  int status = EvalVectorSafe(vec, err_msg, sizeof(err_msg));
+  mlx_vector_array_free(vec);
+  if (status != 0) {
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", err_msg[0] ? err_msg : "MLX synchronous evaluation failed");
+  }
+  return undef;
+}
+
+typedef struct {
+  napi_async_work work;
+  napi_ref cb_ref;
+  mlx_vector_array vec;
+  bool ok;
+  char err[1024];
+} EvalAsyncWork;
+
+static void Execute_EvalAsync(napi_env env, void *data) {
+  (void)env;
+  EvalAsyncWork *w = (EvalAsyncWork *)data;
+  w->err[0] = '\0';
+  int status = EvalVectorSafe(w->vec, w->err, sizeof(w->err));
+  w->ok = (status == 0);
+}
+
+static void Complete_EvalAsync(napi_env env, napi_status status, void *data) {
+  EvalAsyncWork *w = (EvalAsyncWork *)data;
+  if (w->vec.ctx != NULL) {
+    mlx_vector_array_free(w->vec);
+    w->vec.ctx = NULL;
+  }
+
+  napi_value cb, global, argv[1];
+  napi_get_global(env, &global);
+  napi_get_reference_value(env, w->cb_ref, &cb);
+
+  if (status == napi_ok && w->ok) {
+    napi_get_null(env, &argv[0]);
+  } else {
+    napi_value code_val, msg_val;
+    napi_create_string_utf8(env, "MLX_ERR_EVAL_FAILED", NAPI_AUTO_LENGTH, &code_val);
+    const char *msg = w->err[0] != '\0' ? w->err : "MLX async evaluation failed";
+    napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &msg_val);
+    napi_create_error(env, code_val, msg_val, &argv[0]);
+  }
+
+  napi_call_function(env, global, cb, 1, argv, NULL);
+  napi_delete_reference(env, w->cb_ref);
+  napi_delete_async_work(env, w->work);
+  free(w);
+}
+
+static napi_value Export_EvalAsync(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+
+  napi_valuetype cb_type;
+  if (napi_typeof(env, args[1], &cb_type) != napi_ok || cb_type != napi_function) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Second argument to evalAsync must be a callback function");
+  }
+
+  mlx_vector_array vec = { NULL };
+  uint32_t len = 0;
+  if (!ExtractVectorArrayFromJS(env, args[0], &vec, &len)) return NULL;
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  if (len == 0) {
+    napi_value global, js_null;
+    napi_get_global(env, &global);
+    napi_get_null(env, &js_null);
+    napi_call_function(env, global, args[1], 1, &js_null, NULL);
+    return undef;
+  }
+
+  if (!EnsureMetalReady(env)) {
+    mlx_vector_array_free(vec);
+    return NULL;
+  }
+
+  EvalAsyncWork *w = (EvalAsyncWork *)calloc(1, sizeof(EvalAsyncWork));
+  if (w == NULL) {
+    mlx_vector_array_free(vec);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating EvalAsyncWork");
+  }
+
+  w->vec = vec;
+  w->ok = false;
+  napi_create_reference(env, args[1], 1, &w->cb_ref);
+
+  napi_value resource_name;
+  napi_create_string_utf8(env, "mlx-array:evalAsync", NAPI_AUTO_LENGTH, &resource_name);
+  if (napi_create_async_work(env, NULL, resource_name, Execute_EvalAsync, Complete_EvalAsync, w, &w->work) != napi_ok ||
+      napi_queue_async_work(env, w->work) != napi_ok) {
+    mlx_vector_array_free(w->vec);
+    napi_delete_reference(env, w->cb_ref);
+    if (w->work != NULL) napi_delete_async_work(env, w->work);
+    free(w);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to schedule async GPU evaluation work");
+  }
+
+  return undef;
+}
+
+static napi_value Export_Astype(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  mlx_dtype target_dtype;
+  if (!ExtractDtypeArg(env, args[1], &target_dtype)) return NULL;
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_astype(&out, arr, target_dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static bool MapDtypeToTypedArrayType(mlx_dtype dtype, napi_typedarray_type *out_type) {
+  switch (dtype) {
+    case MLX_BOOL:
+    case MLX_UINT8:
+      *out_type = napi_uint8_array;
+      return true;
+    case MLX_UINT16:
+    case MLX_FLOAT16:
+    case MLX_BFLOAT16:
+      *out_type = napi_uint16_array;
+      return true;
+    case MLX_UINT32:
+      *out_type = napi_uint32_array;
+      return true;
+    case MLX_INT8:
+      *out_type = napi_int8_array;
+      return true;
+    case MLX_INT16:
+      *out_type = napi_int16_array;
+      return true;
+    case MLX_INT32:
+      *out_type = napi_int32_array;
+      return true;
+    case MLX_INT64:
+      *out_type = napi_bigint64_array;
+      return true;
+    case MLX_FLOAT32:
+      *out_type = napi_float32_array;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static napi_value Export_ToTypedArray(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!GetArgs(env, info, 1, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[0], &arr)) return NULL;
+
+  mlx_dtype dtype = mlx_array_dtype(arr);
+  napi_typedarray_type ta_type;
+  if (!MapDtypeToTypedArrayType(dtype, &ta_type)) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_DTYPE", "Unsupported MLX dtype for TypedArray readback");
+  }
+
+  // Always enforce dense row-major contiguity (allow_col_major = false) before memcpy!
+  mlx_array contig = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int c_status = mlx_contiguous(&contig, arr, false, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, c_status, "MLX_ERR_EVAL_FAILED")) {
+    if (contig.ctx != NULL) mlx_array_free(contig);
+    return NULL;
+  }
+
+  char err_msg[1024] = { 0 };
+  int e_status = EvalSingleSafe(contig, err_msg, sizeof(err_msg));
+  if (e_status != 0) {
+    mlx_array_free(contig);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", err_msg[0] ? err_msg : "MLX evaluation failed during readback");
+  }
+
+  size_t size = mlx_array_size(contig);
+  size_t nbytes = mlx_array_nbytes(contig);
+
+  void *v8_data = NULL;
+  napi_value arraybuffer;
+  if (napi_create_arraybuffer(env, nbytes, &v8_data, &arraybuffer) != napi_ok) {
+    mlx_array_free(contig);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to allocate V8 ArrayBuffer for readback");
+  }
+
+  if (nbytes > 0 && size > 0) {
+    const uint8_t *src = mlx_array_data_uint8(contig);
+    if (src == NULL || tls_has_error) {
+      mlx_array_free(contig);
+      return CheckMLXStatus(env, 1, "MLX_ERR_EVAL_FAILED") ? NULL : NULL;
+    }
+    if (dtype == MLX_BOOL) {
+      uint8_t *dst = (uint8_t *)v8_data;
+      for (size_t i = 0; i < size; i++) {
+        dst[i] = src[i] ? 1 : 0;
+      }
+    } else {
+      memcpy(v8_data, src, nbytes);
+    }
+  }
+
+  mlx_array_free(contig);
+
+  napi_value typedarray;
+  if (napi_create_typedarray(env, ta_type, size, arraybuffer, 0, &typedarray) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to create TypedArray view");
+  }
+  return typedarray;
+}
+
+// ============================================================================
 // 6. MODULE INITIALIZATION (STRICTLY LAZY — NO METAL CALLS, NO CHDIR)
 // ============================================================================
 
@@ -835,7 +1161,12 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("full", Export_Full),
     MLX_METHOD("arange", Export_Arange),
     MLX_METHOD("linspace", Export_Linspace),
-    MLX_METHOD("eye", Export_Eye)
+    MLX_METHOD("eye", Export_Eye),
+
+    MLX_METHOD("evalSync", Export_EvalSync),
+    MLX_METHOD("evalAsync", Export_EvalAsync),
+    MLX_METHOD("astype", Export_Astype),
+    MLX_METHOD("toTypedArray", Export_ToTypedArray)
   };
 
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
