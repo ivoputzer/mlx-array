@@ -1,0 +1,506 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  isMetalAvailable,
+  memorySnapshot,
+  clearCache,
+  tidy,
+  evalSync,
+  array,
+  scalar,
+  ones,
+  arange,
+  reshape,
+  transpose,
+  broadcastTo,
+  add,
+  sub,
+  mul,
+  mean,
+  square,
+  rsqrt,
+  norm,
+  where,
+  matmul,
+  softmax
+} from '../../index.js'
+import {
+  silu,
+  gelu,
+  relu,
+  sigmoid,
+  tanh,
+  erf,
+  tril,
+  triu,
+  fastRmsNorm,
+  fastLayerNorm,
+  fastRope,
+  fastScaledDotProductAttention
+} from '../../lib/fast.js'
+import {
+  quantize,
+  dequantize,
+  quantizedMatmul
+} from '../../lib/quant.js'
+
+function assertAllClose (actual, expected, atol = 1e-5, label = '') {
+  assert.equal(actual.length, expected.length, `${label} length mismatch`)
+  for (let i = 0; i < actual.length; i++) {
+    assert.equal(Number.isNaN(actual[i]), false, `${label} unexpected NaN at index ${i}`)
+    const diff = Math.abs(actual[i] - expected[i])
+    assert.ok(
+      diff <= atol,
+      `${label} mismatch at index ${i}: actual=${actual[i]} vs expected=${expected[i]} (diff=${diff}, atol=${atol})`
+    )
+  }
+}
+
+// High-precision Abramowitz & Stegun 7.1.26 erf reference (~1.5e-7 max error)
+function jsErf (x) {
+  const sign = x < 0 ? -1 : 1
+  const ax = Math.abs(x)
+  const t = 1 / (1 + 0.3275911 * ax)
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax)
+  return sign * y
+}
+
+function makeDeterministicWeights (rows, cols, seedOffset = 0) {
+  const buf = new Float32Array(rows * cols)
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const idx = r * cols + c
+      buf[idx] = 0.08 * Math.sin((idx + 1 + seedOffset) * 0.173) + 0.04 * Math.cos((r * 7 + c * 13 + seedOffset) * 0.097)
+    }
+  }
+  return array(buf, [rows, cols], { dtype: 'float32' })
+}
+
+describe('native Metal fused Transformer kernels, activations & affine quantization', { skip: !isMetalAvailable() }, () => {
+  it('confirms Apple Silicon Metal GPU is active (never skipped)', () => {
+    assert.equal(isMetalAvailable(), true, 'Expected real Apple Silicon Metal GPU to be available')
+  })
+
+  it('computes sigmoid, tanh, erf, relu, silu, and gelu (exact & tanh) accurately on Metal GPU', () => {
+    const xs = [-3.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0]
+    using x = array(xs, { dtype: 'float32' })
+
+    using sigOut = sigmoid(x)
+    using tanhOut = tanh(x)
+    using erfOut = erf(x)
+    using reluOut = relu(x)
+    using siluOut = silu(x)
+    using geluExactOut = gelu(x)
+    using geluTanhOut = gelu(x, { approximate: 'tanh' })
+    using geluBoolOut = gelu(x, true)
+
+    const expSig = xs.map(v => 1 / (1 + Math.exp(-v)))
+    const expTanh = xs.map(v => Math.tanh(v))
+    const expErf = xs.map(v => jsErf(v))
+    const expRelu = xs.map(v => Math.max(v, 0))
+    const expSilu = xs.map((v, i) => v * expSig[i])
+    const expGeluExact = xs.map(v => 0.5 * v * (1 + jsErf(v / Math.SQRT2)))
+    const expGeluTanh = xs.map(v => 0.5 * v * (1 + Math.tanh(Math.sqrt(2 / Math.PI) * (v + 0.044715 * v * v * v))))
+
+    assertAllClose(Array.from(sigOut.toTypedArray()), expSig, 1e-6, 'sigmoid')
+    assertAllClose(Array.from(tanhOut.toTypedArray()), expTanh, 1e-6, 'tanh')
+    assertAllClose(Array.from(erfOut.toTypedArray()), expErf, 1e-6, 'erf')
+    assertAllClose(Array.from(reluOut.toTypedArray()), expRelu, 1e-7, 'relu')
+    assertAllClose(Array.from(siluOut.toTypedArray()), expSilu, 1e-6, 'silu')
+    assertAllClose(Array.from(geluExactOut.toTypedArray()), expGeluExact, 1e-6, 'gelu(exact)')
+    assertAllClose(Array.from(geluTanhOut.toTypedArray()), expGeluTanh, 1e-6, 'gelu(tanh)')
+    assertAllClose(Array.from(geluBoolOut.toTypedArray()), expGeluTanh, 1e-6, 'gelu(true)')
+
+    // Scalar auto-coercion on GPU
+    using sSilu = silu(2.0)
+    assertAllClose([sSilu.item()], [2.0 / (1 + Math.exp(-2.0))], 1e-6, 'silu(scalar)')
+    using sRelu = relu(-4.5)
+    assert.equal(sRelu.item(), 0)
+  })
+
+  it('extracts lower and upper triangular matrices via tril and triu across diagonal offsets', () => {
+    using mat = reshape(arange(1, 10, 1, { dtype: 'float32' }), [3, 3])
+
+    using l0 = tril(mat)
+    assert.deepEqual(l0.toArray(), [
+      [1, 0, 0],
+      [4, 5, 0],
+      [7, 8, 9]
+    ])
+
+    using lSub = tril(mat, { k: -1 })
+    assert.deepEqual(lSub.toArray(), [
+      [0, 0, 0],
+      [4, 0, 0],
+      [7, 8, 0]
+    ])
+
+    using u0 = triu(mat)
+    assert.deepEqual(u0.toArray(), [
+      [1, 2, 3],
+      [0, 5, 6],
+      [0, 0, 9]
+    ])
+
+    using uSuper = triu(mat, 1)
+    assert.deepEqual(uSuper.toArray(), [
+      [0, 2, 3],
+      [0, 0, 6],
+      [0, 0, 0]
+    ])
+  })
+
+  it('matches float32 reference math for fastRmsNorm (with & without weight) and fastLayerNorm', () => {
+    using x = makeDeterministicWeights(6, 64, 11)
+    using w = array(Array.from({ length: 64 }, (_, i) => 0.75 + 0.5 * Math.sin(i * 0.2)), { dtype: 'float32' })
+    using b = array(Array.from({ length: 64 }, (_, i) => -0.1 + 0.05 * Math.cos(i * 0.3)), { dtype: 'float32' })
+    const eps = 1e-5
+
+    // 1. fastRmsNorm with weight
+    using rmsWeighted = fastRmsNorm(x, w, eps)
+    using refRmsNoW = tidy(() => mul(x, rsqrt(add(mean(square(x), { axis: -1, keepDims: true }), eps))))
+    using refRmsW = tidy(() => mul(refRmsNoW, w))
+    assertAllClose(Array.from(rmsWeighted.toTypedArray()), Array.from(refRmsW.toTypedArray()), 1e-5, 'fastRmsNorm(weight)')
+
+    // 2. fastRmsNorm without weight (weight = null)
+    using rmsUnweighted = fastRmsNorm(x, null, { eps })
+    assertAllClose(Array.from(rmsUnweighted.toTypedArray()), Array.from(refRmsNoW.toTypedArray()), 1e-5, 'fastRmsNorm(null)')
+
+    // 3. fastLayerNorm with weight & bias, and without weight & bias
+    using lnAffine = fastLayerNorm(x, w, b, eps)
+    using lnBare = fastLayerNorm(x, null, null, { eps })
+    using refLnBare = tidy(() => {
+      const mu = mean(x, { axis: -1, keepDims: true })
+      const xc = sub(x, mu)
+      const v = mean(square(xc), { axis: -1, keepDims: true })
+      return mul(xc, rsqrt(add(v, eps)))
+    })
+    using refLnAffine = tidy(() => add(mul(refLnBare, w), b))
+
+    assertAllClose(Array.from(lnBare.toTypedArray()), Array.from(refLnBare.toTypedArray()), 1e-5, 'fastLayerNorm(null,null)')
+    assertAllClose(Array.from(lnAffine.toTypedArray()), Array.from(refLnAffine.toTypedArray()), 1e-5, 'fastLayerNorm(w,b)')
+  })
+
+  it('executes fastRope across non-traditional, traditional, integer offset, dynamic MLXArray offset, and custom freqs', () => {
+    // [B=2, H=1, L=4, D=4]
+    const raw = Array.from({ length: 32 }, (_, i) => (i + 1) * 0.125)
+    using x = array(raw, [2, 1, 4, 4], { dtype: 'float32' })
+
+    // RoPE is an orthogonal rotation: L2 norm along head_dim must be strictly preserved!
+    using ropeStd = fastRope(x, 4, { base: 10000, offset: 3 })
+    using ropeTrad = fastRope(x, 4, { traditional: true, base: 10000, offset: 3 })
+    using origNorms = norm(x, { axis: -1 })
+    using stdNorms = norm(ropeStd, { axis: -1 })
+    using tradNorms = norm(ropeTrad, { axis: -1 })
+
+    assertAllClose(Array.from(stdNorms.toTypedArray()), Array.from(origNorms.toTypedArray()), 1e-5, 'RoPE norm preservation')
+    assertAllClose(Array.from(tradNorms.toTypedArray()), Array.from(origNorms.toTypedArray()), 1e-5, 'RoPE traditional norm preservation')
+
+    // Verify exact non-traditional rotation formula on batch 0, pos t, offset=3:
+    // half_dims = 2; inv_freqs = [1, 10000^(-1/2) = 0.01]; theta = (t + 3) * inv_freqs
+    const expectedStd = []
+    for (let b = 0; b < 2; b++) {
+      for (let t = 0; t < 4; t++) {
+        const baseIdx = (b * 4 + t) * 4
+        const x0 = raw[baseIdx]
+        const x1 = raw[baseIdx + 1]
+        const x2 = raw[baseIdx + 2]
+        const x3 = raw[baseIdx + 3]
+        const pos = t + 3
+        const th0 = pos * 1.0
+        const th1 = pos * 0.01
+        expectedStd.push(
+          x0 * Math.cos(th0) - x2 * Math.sin(th0),
+          x1 * Math.cos(th1) - x3 * Math.sin(th1),
+          x0 * Math.sin(th0) + x2 * Math.cos(th0),
+          x1 * Math.sin(th1) + x3 * Math.cos(th1)
+        )
+      }
+    }
+    assertAllClose(Array.from(ropeStd.toTypedArray()), expectedStd, 1e-5, 'fastRope exact values')
+
+    // Dynamic MLXArray 0D scalar offset and 1D [1] offset must both match integer offset 3 across all batches
+    using dyn0dOff = scalar(3, { dtype: 'int32' })
+    using ropeDyn0d = fastRope(x, 4, { base: 10000, offset: dyn0dOff })
+    assertAllClose(Array.from(ropeDyn0d.toTypedArray()), expectedStd, 1e-5, 'fastRope dynamic 0D scalar offset')
+
+    using dyn1dSingleOff = array(new Int32Array([3]), [1])
+    using ropeDyn1dSingle = fastRope(x, 4, { base: 10000, offset: dyn1dSingleOff })
+    assertAllClose(Array.from(ropeDyn1dSingle.toTypedArray()), expectedStd, 1e-5, 'fastRope dynamic 1D [1] offset')
+
+    // Dynamic per-batch heterogeneous vector offset [3, 7]
+    using dynBatchOff = array(new Int32Array([3, 7]), [2])
+    using ropeDynBatch = fastRope(x, 4, { base: 10000, offset: dynBatchOff })
+    const expectedHeteroBatch = [...expectedStd.slice(0, 16)]
+    for (let t = 0; t < 4; t++) {
+      const baseIdx = (1 * 4 + t) * 4
+      const pos = t + 7
+      const th0 = pos * 1.0
+      const th1 = pos * 0.01
+      expectedHeteroBatch.push(
+        raw[baseIdx] * Math.cos(th0) - raw[baseIdx + 2] * Math.sin(th0),
+        raw[baseIdx + 1] * Math.cos(th1) - raw[baseIdx + 3] * Math.sin(th1),
+        raw[baseIdx] * Math.sin(th0) + raw[baseIdx + 2] * Math.cos(th0),
+        raw[baseIdx + 1] * Math.sin(th1) + raw[baseIdx + 3] * Math.cos(th1)
+      )
+    }
+    assertAllClose(Array.from(ropeDynBatch.toTypedArray()), expectedHeteroBatch, 1e-5, 'fastRope dynamic per-batch [3, 7] offset')
+
+    // Custom freqs = [1.0, 100.0] (note MLX uses inv_freqs = 1 / freqs -> [1.0, 0.01] === base 10000 for dims=4!)
+    using customFreqs = array([1.0, 100.0], { dtype: 'float32' })
+    using ropeCustomFreqs = fastRope(x, 4, { offset: 3, freqs: customFreqs })
+    assertAllClose(Array.from(ropeCustomFreqs.toTypedArray()), expectedStd, 1e-5, 'fastRope custom freqs')
+  })
+
+  it('executes fastScaledDotProductAttention across unmasked, causal, additive array mask, and boolean mask (with GQA)', () => {
+    const B = 2
+    const H = 4
+    const HKV = 2
+    const L = 8
+    const D = 32
+    const scale = 1 / Math.sqrt(D)
+
+    using q = reshape(makeDeterministicWeights(B * H * L, D, 1), [B, H, L, D])
+    using k = reshape(makeDeterministicWeights(B * HKV * L, D, 2), [B, HKV, L, D])
+    using v = reshape(makeDeterministicWeights(B * HKV * L, D, 3), [B, HKV, L, D])
+
+    // Expand KV heads [B, 2, L, D] -> [B, 4, L, D] (each KV head repeated twice in GQA order: [kv0, kv0, kv1, kv1])
+    function expandKvHeads (kv) {
+      return tidy(() => {
+        const exp = reshape(kv, [B, HKV, 1, L, D])
+        const broad = broadcastTo(exp, [B, HKV, H / HKV, L, D])
+        return reshape(broad, [B, H, L, D])
+      })
+    }
+
+    using kExp = expandKvHeads(k)
+    using vExp = expandKvHeads(v)
+
+    // 1. Unmasked SDPA
+    using outUnmasked = fastScaledDotProductAttention(q, k, v)
+    using refUnmasked = tidy(() => {
+      const scores = mul(matmul(q, transpose(kExp, [0, 1, 3, 2])), scale)
+      return matmul(softmax(scores, { axis: -1 }), vExp)
+    })
+    assertAllClose(Array.from(outUnmasked.toTypedArray()), Array.from(refUnmasked.toTypedArray()), 1e-5, 'SDPA unmasked')
+
+    // 2. Causal SDPA
+    using outCausal = fastScaledDotProductAttention(q, k, v, { maskMode: 'causal' })
+    using causalBool2d = tril(ones([L, L], { dtype: 'bool' }))
+    using causalBool4d = reshape(causalBool2d, [1, 1, L, L])
+    using refCausal = tidy(() => {
+      const scores = mul(matmul(q, transpose(kExp, [0, 1, 3, 2])), scale)
+      const masked = where(causalBool4d, scores, -1e9)
+      return matmul(softmax(masked, { axis: -1 }), vExp)
+    })
+    assertAllClose(Array.from(outCausal.toTypedArray()), Array.from(refCausal.toTypedArray()), 1e-5, 'SDPA causal')
+
+    // 3. Boolean array mask SDPA (must match causal when passed causalBool4d!)
+    using outBoolMask = fastScaledDotProductAttention(q, k, v, { mask: causalBool4d })
+    assertAllClose(Array.from(outBoolMask.toTypedArray()), Array.from(refCausal.toTypedArray()), 1e-5, 'SDPA bool array mask')
+
+    // 4. Additive float32 array mask SDPA
+    using additiveMask = tidy(() => where(causalBool4d, 0.0, -1e4))
+    using outAdditiveMask = fastScaledDotProductAttention(q, k, v, { maskMode: 'array', mask: additiveMask })
+    using refAdditive = tidy(() => {
+      const scores = add(mul(matmul(q, transpose(kExp, [0, 1, 3, 2])), scale), additiveMask)
+      return matmul(softmax(scores, { axis: -1 }), vExp)
+    })
+    assertAllClose(Array.from(outAdditiveMask.toTypedArray()), Array.from(refAdditive.toTypedArray()), 1e-5, 'SDPA additive array mask')
+  })
+
+  it('round-trips quantize, dequantize, and quantizedMatmul accurately across 4-bit, 8-bit, transpose=false, and mxfp4', () => {
+    using x = makeDeterministicWeights(5, 128, 100)
+    using w = makeDeterministicWeights(96, 128, 200)
+
+    // 1. 4-bit affine quantization & quantizedMatmul vs dequantize + matmul
+    const q4 = quantize(w, { groupSize: 64, bits: 4, mode: 'affine' })
+    using w4 = q4.weights
+    using s4 = q4.scales
+    using b4 = q4.biases
+    assert.deepEqual(w4.shape, [96, 16])
+    assert.equal(w4.dtype, 'uint32')
+    assert.deepEqual(s4.shape, [96, 2])
+    assert.deepEqual(b4.shape, [96, 2])
+
+    using dq4F16 = dequantize(w4, s4, b4)
+    assert.equal(dq4F16.dtype, 'float16')
+    using dq4F32 = dequantize(w4, s4, b4, { dtype: 'float32' })
+    assert.equal(dq4F32.dtype, 'float32')
+
+    using qmm4 = quantizedMatmul(x, w4, s4, b4)
+    using ref4 = tidy(() => matmul(x, transpose(dq4F32)))
+    assertAllClose(Array.from(qmm4.toTypedArray()), Array.from(ref4.toTypedArray()), 1e-4, '4-bit quantizedMatmul parity')
+
+    // transpose: false path ([5, 96] @ dequant([96, 128]) -> [5, 128])
+    using xLeft = makeDeterministicWeights(5, 96, 300)
+    using qmmNoTrans = quantizedMatmul(xLeft, w4, s4, b4, { transpose: false })
+    using refNoTrans = tidy(() => matmul(xLeft, dq4F32))
+    assertAllClose(Array.from(qmmNoTrans.toTypedArray()), Array.from(refNoTrans.toTypedArray()), 1e-4, '4-bit quantizedMatmul(transpose=false)')
+
+    // 2. 8-bit affine quantization reconstructs original float32 weights within ~1e-3
+    const q8 = quantize(w, { groupSize: 32, bits: 8, mode: 'affine' })
+    using w8 = q8.weights
+    using s8 = q8.scales
+    using b8 = q8.biases
+    using dq8 = dequantize(w8, s8, b8, { groupSize: 32, bits: 8, dtype: 'float32' })
+    assertAllClose(Array.from(dq8.toTypedArray()), Array.from(w.toTypedArray()), 2e-3, '8-bit affine reconstruction')
+
+    // 3. Non-affine mxfp4 (2-tensor output -> biases: null, 3-arg dequantize, 4-arg quantizedMatmul)
+    const qMx = quantize(w, { mode: 'mxfp4' })
+    using wMx = qMx.weights
+    using sMx = qMx.scales
+    assert.equal(qMx.biases, null)
+    using dqMx = dequantize(wMx, sMx, { mode: 'mxfp4', dtype: 'float32' })
+    using qmmMx = quantizedMatmul(x, wMx, sMx, { mode: 'mxfp4' })
+    using refMx = tidy(() => matmul(x, transpose(dqMx)))
+    assertAllClose(Array.from(qmmMx.toTypedArray()), Array.from(refMx.toTypedArray()), 1e-4, 'mxfp4 quantizedMatmul parity')
+  })
+
+  it('executes a full 1-layer 4-bit quantized GQA (H=8, HKV=2, D=64) + fastRope + causal SDPA + SwiGLU block with float32 parity and 0 B memory leak over 200 tidy() steps', () => {
+    const B = 2
+    const L = 12
+    const H = 8
+    const HKV = 2
+    const D = 64
+    const hiddenDim = H * D // 512
+    const kvDim = HKV * D // 128
+    const ffnDim = 1024
+    const eps = 1e-5
+
+    // Allocate persistent block inputs & weights outside the 200-step loop
+    const resources = []
+    const track = t => {
+      resources.push(t)
+      return t
+    }
+    const trackQuant = q => {
+      resources.push(q.weights, q.scales, q.biases)
+      return q
+    }
+
+    try {
+      const x = track(reshape(makeDeterministicWeights(B * L, hiddenDim, 10), [B, L, hiddenDim]))
+      const attnNormW = track(array(Array.from({ length: hiddenDim }, (_, i) => 0.9 + 0.2 * Math.sin(i * 0.11)), { dtype: 'float32' }))
+      const ffnNormW = track(array(Array.from({ length: hiddenDim }, (_, i) => 0.85 + 0.25 * Math.cos(i * 0.07)), { dtype: 'float32' }))
+
+      const wqRaw = track(makeDeterministicWeights(hiddenDim, hiddenDim, 20))
+      const wkRaw = track(makeDeterministicWeights(kvDim, hiddenDim, 30))
+      const wvRaw = track(makeDeterministicWeights(kvDim, hiddenDim, 40))
+      const woRaw = track(makeDeterministicWeights(hiddenDim, hiddenDim, 50))
+      const wGateRaw = track(makeDeterministicWeights(ffnDim, hiddenDim, 60))
+      const wUpRaw = track(makeDeterministicWeights(ffnDim, hiddenDim, 70))
+      const wDownRaw = track(makeDeterministicWeights(hiddenDim, ffnDim, 80))
+
+      const qWq = trackQuant(quantize(wqRaw, { groupSize: 64, bits: 4 }))
+      const qWk = trackQuant(quantize(wkRaw, { groupSize: 64, bits: 4 }))
+      const qWv = trackQuant(quantize(wvRaw, { groupSize: 64, bits: 4 }))
+      const qWo = trackQuant(quantize(woRaw, { groupSize: 64, bits: 4 }))
+      const qWGate = trackQuant(quantize(wGateRaw, { groupSize: 64, bits: 4 }))
+      const qWUp = trackQuant(quantize(wUpRaw, { groupSize: 64, bits: 4 }))
+      const qWDown = trackQuant(quantize(wDownRaw, { groupSize: 64, bits: 4 }))
+
+      // Materialize all persistent quantized weights before capturing baseline memory
+      evalSync(...resources)
+
+      function forwardQuantizedBlock (inp) {
+        return tidy(() => {
+          const h = fastRmsNorm(inp, attnNormW, eps)
+          const q = transpose(reshape(quantizedMatmul(h, qWq.weights, qWq.scales, qWq.biases), [B, L, H, D]), [0, 2, 1, 3])
+          const k = transpose(reshape(quantizedMatmul(h, qWk.weights, qWk.scales, qWk.biases), [B, L, HKV, D]), [0, 2, 1, 3])
+          const v = transpose(reshape(quantizedMatmul(h, qWv.weights, qWv.scales, qWv.biases), [B, L, HKV, D]), [0, 2, 1, 3])
+
+          const qRope = fastRope(q, D, { base: 10000 })
+          const kRope = fastRope(k, D, { base: 10000 })
+
+          const attn = fastScaledDotProductAttention(qRope, kRope, v, { maskMode: 'causal' })
+          const attnFlat = reshape(transpose(attn, [0, 2, 1, 3]), [B, L, hiddenDim])
+          const x1 = add(inp, quantizedMatmul(attnFlat, qWo.weights, qWo.scales, qWo.biases))
+
+          const h2 = fastRmsNorm(x1, ffnNormW, eps)
+          const gate = silu(quantizedMatmul(h2, qWGate.weights, qWGate.scales, qWGate.biases))
+          const up = quantizedMatmul(h2, qWUp.weights, qWUp.scales, qWUp.biases)
+          const ffn = quantizedMatmul(mul(gate, up), qWDown.weights, qWDown.scales, qWDown.biases)
+          return add(x1, ffn)
+        })
+      }
+
+      function forwardDequantFloat32Ref (inp) {
+        return tidy(() => {
+          const refRms = (t, w) => mul(mul(t, rsqrt(add(mean(square(t), { axis: -1, keepDims: true }), eps))), w)
+          const dqLinear = (t, qw) => {
+            const dq = dequantize(qw.weights, qw.scales, qw.biases, { dtype: 'float32' })
+            return matmul(t, transpose(dq))
+          }
+
+          const h = refRms(inp, attnNormW)
+          const q = transpose(reshape(dqLinear(h, qWq), [B, L, H, D]), [0, 2, 1, 3])
+          const k = transpose(reshape(dqLinear(h, qWk), [B, L, HKV, D]), [0, 2, 1, 3])
+          const v = transpose(reshape(dqLinear(h, qWv), [B, L, HKV, D]), [0, 2, 1, 3])
+
+          const qRope = fastRope(q, D, { base: 10000 })
+          const kRope = fastRope(k, D, { base: 10000 })
+
+          // Manual GQA head repeat [B, 2, L, 64] -> [B, 8, L, 64] + manual causal tril mask + softmax
+          const kExp = reshape(broadcastTo(reshape(kRope, [B, HKV, 1, L, D]), [B, HKV, H / HKV, L, D]), [B, H, L, D])
+          const vExp = reshape(broadcastTo(reshape(v, [B, HKV, 1, L, D]), [B, HKV, H / HKV, L, D]), [B, H, L, D])
+          const scores = mul(matmul(qRope, transpose(kExp, [0, 1, 3, 2])), 1 / Math.sqrt(D))
+          const causalMask = reshape(tril(ones([L, L], { dtype: 'bool' })), [1, 1, L, L])
+          const probs = softmax(where(causalMask, scores, -1e9), { axis: -1 })
+          const attn = matmul(probs, vExp)
+
+          const attnFlat = reshape(transpose(attn, [0, 2, 1, 3]), [B, L, hiddenDim])
+          const x1 = add(inp, dqLinear(attnFlat, qWo))
+
+          const h2 = refRms(x1, ffnNormW)
+          const gatePre = dqLinear(h2, qWGate)
+          const gate = mul(gatePre, sigmoid(gatePre))
+          const up = dqLinear(h2, qWUp)
+          const ffn = dqLinear(mul(gate, up), qWDown)
+          return add(x1, ffn)
+        })
+      }
+
+      // 1. Verify numerical parity between fused quantized block and float32 dequantize + matmul reference
+      {
+        using fusedOut = forwardQuantizedBlock(x)
+        using refOut = forwardDequantFloat32Ref(x)
+        assert.deepEqual(fusedOut.shape, [B, L, hiddenDim])
+        assertAllClose(
+          Array.from(fusedOut.toTypedArray()),
+          Array.from(refOut.toTypedArray()),
+          1e-4,
+          '1-layer 4-bit GQA + RoPE + Causal SDPA + SwiGLU Transformer block'
+        )
+      }
+
+      // 2. Warm up allocator once, clear cache, then assert 0 B active memory delta across 200 tidy() steps!
+      tidy(() => {
+        const warm = forwardQuantizedBlock(x)
+        evalSync(warm)
+      })
+      clearCache()
+      const baselineActive = memorySnapshot().active
+
+      for (let step = 0; step < 200; step++) {
+        tidy(() => {
+          const out = forwardQuantizedBlock(x)
+          evalSync(out)
+        })
+      }
+
+      clearCache()
+      const afterActive = memorySnapshot().active
+      assert.equal(
+        afterActive - baselineActive,
+        0,
+        `Expected 0 B active Unified Memory delta over 200 tidy() Transformer steps, baseline=${baselineActive} B, after=${afterActive} B`
+      )
+    } finally {
+      for (const r of resources) {
+        if (r && r.available) r.dispose()
+      }
+      clearCache()
+    }
+  })
+})
