@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, readdirSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -133,8 +133,22 @@ function findMetallib (dir) {
   return null
 }
 
+function detectGenerator (hasNinja) {
+  const cachePath = path.join(buildDir, 'CMakeCache.txt')
+  if (existsSync(cachePath)) {
+    const match = readFileSync(cachePath, 'utf8').match(/^CMAKE_GENERATOR:INTERNAL=(.+)$/m)
+    if (match) return match[1].trim()
+  }
+  return hasNinja ? 'Ninja' : 'default'
+}
+
 const env = resolveBuildEnv()
+env.CMAKE_BUILD_PARALLEL_LEVEL = String(jobs)
 const isFreshConfigure = !existsSync(path.join(buildDir, 'CMakeCache.txt'))
+const hasNinja = isFreshConfigure && spawnSync('ninja', ['--version'], { stdio: 'ignore', env }).status === 0
+const generator = detectGenerator(hasNinja)
+
+console.log(`build: generator=${generator} jobs=${jobs}`)
 
 if (isFreshConfigure || cmakeOnly) {
   const generatorArgs = []
@@ -143,8 +157,7 @@ if (isFreshConfigure || cmakeOnly) {
   if (isFreshConfigure) {
     cleanRestoredDepsArtifacts({ removeBuildDirs: false })
 
-    const ninjaProbe = spawnSync('ninja', ['--version'], { stdio: 'ignore', env })
-    if (ninjaProbe.status === 0) {
+    if (hasNinja) {
       generatorArgs.push('-G', 'Ninja')
     }
 

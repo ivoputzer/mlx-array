@@ -40,12 +40,18 @@ jobs:
       - name: Read package.json metadata
         id: pkg
         run: |
-          PKG_JSON=$(node -e "const p = require('./package.json'); process.stdout.write(JSON.stringify({ name: p.name, version: p.version }))")
-          echo "json=$PKG_JSON" >> "$GITHUB_OUTPUT"
+          node <<'EOF'
+          const fs = require('node:fs')
+          const p = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+          const version = typeof p.version === 'string' ? p.version : ''
+          const isRelease = p.private !== true && /^\d+\.\d+\.\d+$/.test(version) && version !== '0.0.0'
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `json=${JSON.stringify({ name: p.name, version, private: p.private === true })}\n`)
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `is_release=${isRelease}\n`)
+          EOF
 
       - name: Preflight Xcode MetalToolchain
         run: |
-          xcrun -sdk macosx metal -v || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx metal -v || (xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal -v)
 
       - name: Install Ninja and ccache
         env:
@@ -116,17 +122,23 @@ jobs:
           gh release upload edge ./mlx.node ./default.metallib --clobber
 
       - name: Publish release version to npm with provenance
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(fromJSON(steps.pkg.outputs.json).version, '-')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pkg.outputs.is_release == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PKG_NAME: ${{ fromJSON(steps.pkg.outputs.json).name }}
+          PKG_VERSION: ${{ fromJSON(steps.pkg.outputs.json).version }}
+          PKG_PRIVATE: ${{ fromJSON(steps.pkg.outputs.json).private }}
         run: |
-          VERSION="${{ fromJSON(steps.pkg.outputs.json).version }}"
+          if [ "$PKG_PRIVATE" = "true" ] || [ "$PKG_VERSION" = "0.0.0" ] || ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to publish non-release version '$PKG_VERSION' (private=$PKG_PRIVATE)"
+            exit 1
+          fi
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
             echo "Skipping npm publish (NPM_TOKEN not configured)"
             exit 0
           fi
-          if npm view "mlx-array@$VERSION" version >/dev/null 2>&1; then
-            echo "mlx-array@$VERSION is already published on npm"
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${PKG_VERSION} is already published on npm"
             exit 0
           fi
           npm publish --provenance --access public
