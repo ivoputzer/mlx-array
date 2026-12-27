@@ -1544,6 +1544,288 @@ static napi_value Export_SplitSections(napi_env env, napi_callback_info info) {
 }
 
 // ============================================================================
+// 8. MILESTONE 5 EXPORTS: ELEMENTWISE ARITHMETIC, MASKING & AXIS REDUCTIONS
+// ============================================================================
+
+#define DEFINE_UNARY_OP(ExportName, MlxFn)                                       \
+  static napi_value ExportName(napi_env env, napi_callback_info info) {          \
+    napi_value args[1];                                                          \
+    if (!GetArgs(env, info, 1, args)) return NULL;                               \
+    if (!EnsureMetalReady(env)) return NULL;                                     \
+    mlx_array a;                                                                 \
+    if (!ExtractMLXArray(env, args[0], &a)) return NULL;                         \
+    mlx_array out = mlx_array_new();                                             \
+    pthread_mutex_lock(&g_eval_mutex);                                           \
+    int status = MlxFn(&out, a, g_gpu_stream);                                   \
+    pthread_mutex_unlock(&g_eval_mutex);                                         \
+    if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {                   \
+      if (out.ctx != NULL) mlx_array_free(out);                                  \
+      return NULL;                                                               \
+    }                                                                            \
+    return WrapMLXArray(env, out);                                               \
+  }
+
+#define DEFINE_BINARY_OP(ExportName, MlxFn)                                      \
+  static napi_value ExportName(napi_env env, napi_callback_info info) {          \
+    napi_value args[2];                                                          \
+    if (!GetArgs(env, info, 2, args)) return NULL;                               \
+    if (!EnsureMetalReady(env)) return NULL;                                     \
+    mlx_array a, b;                                                              \
+    if (!ExtractMLXArray(env, args[0], &a)) return NULL;                         \
+    if (!ExtractMLXArray(env, args[1], &b)) return NULL;                         \
+    mlx_array out = mlx_array_new();                                             \
+    pthread_mutex_lock(&g_eval_mutex);                                           \
+    int status = MlxFn(&out, a, b, g_gpu_stream);                                \
+    pthread_mutex_unlock(&g_eval_mutex);                                         \
+    if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {                \
+      if (out.ctx != NULL) mlx_array_free(out);                                  \
+      return NULL;                                                               \
+    }                                                                            \
+    return WrapMLXArray(env, out);                                               \
+  }
+
+DEFINE_BINARY_OP(Export_Add, mlx_add)
+DEFINE_BINARY_OP(Export_Sub, mlx_subtract)
+DEFINE_BINARY_OP(Export_Mul, mlx_multiply)
+DEFINE_BINARY_OP(Export_Div, mlx_divide)
+DEFINE_BINARY_OP(Export_Pow, mlx_power)
+DEFINE_BINARY_OP(Export_Minimum, mlx_minimum)
+DEFINE_BINARY_OP(Export_Maximum, mlx_maximum)
+DEFINE_BINARY_OP(Export_Equal, mlx_equal)
+DEFINE_BINARY_OP(Export_NotEqual, mlx_not_equal)
+DEFINE_BINARY_OP(Export_Less, mlx_less)
+DEFINE_BINARY_OP(Export_LessEqual, mlx_less_equal)
+DEFINE_BINARY_OP(Export_Greater, mlx_greater)
+DEFINE_BINARY_OP(Export_GreaterEqual, mlx_greater_equal)
+
+DEFINE_UNARY_OP(Export_Neg, mlx_negative)
+DEFINE_UNARY_OP(Export_Abs, mlx_abs)
+DEFINE_UNARY_OP(Export_Sqrt, mlx_sqrt)
+DEFINE_UNARY_OP(Export_Rsqrt, mlx_rsqrt)
+DEFINE_UNARY_OP(Export_Square, mlx_square)
+DEFINE_UNARY_OP(Export_Exp, mlx_exp)
+DEFINE_UNARY_OP(Export_Log, mlx_log)
+DEFINE_UNARY_OP(Export_Sin, mlx_sin)
+DEFINE_UNARY_OP(Export_Cos, mlx_cos)
+
+static napi_value Export_Where(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array cond, x, y;
+  if (!ExtractMLXArray(env, args[0], &cond)) return NULL;
+  if (!ExtractMLXArray(env, args[1], &x)) return NULL;
+  if (!ExtractMLXArray(env, args[2], &y)) return NULL;
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_where(&out, cond, x, y, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Clip(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  mlx_array a_min = { NULL };
+  mlx_array a_max = { NULL };
+  napi_valuetype min_type, max_type;
+  napi_typeof(env, args[1], &min_type);
+  napi_typeof(env, args[2], &max_type);
+
+  if (min_type != napi_null && min_type != napi_undefined) {
+    if (!ExtractMLXArray(env, args[1], &a_min)) return NULL;
+  }
+  if (max_type != napi_null && max_type != napi_undefined) {
+    if (!ExtractMLXArray(env, args[2], &a_max)) return NULL;
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_clip(&out, a, a_min, a_max, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+#define DEFINE_REDUCE_OP(ExportName, MlxAllFn, MlxAxesFn)                        \
+  static napi_value ExportName(napi_env env, napi_callback_info info) {          \
+    napi_value args[3];                                                          \
+    if (!GetArgs(env, info, 3, args)) return NULL;                               \
+    if (!EnsureMetalReady(env)) return NULL;                                     \
+    mlx_array a;                                                                 \
+    if (!ExtractMLXArray(env, args[0], &a)) return NULL;                         \
+    bool keepdims = false;                                                       \
+    if (napi_get_value_bool(env, args[2], &keepdims) != napi_ok) {               \
+      return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "keepDims must be a boolean"); \
+    }                                                                            \
+    napi_valuetype ax_type;                                                      \
+    napi_typeof(env, args[1], &ax_type);                                         \
+    mlx_array out = mlx_array_new();                                             \
+    int status = 0;                                                              \
+    if (ax_type == napi_null || ax_type == napi_undefined) {                     \
+      pthread_mutex_lock(&g_eval_mutex);                                         \
+      status = MlxAllFn(&out, a, keepdims, g_gpu_stream);                        \
+      pthread_mutex_unlock(&g_eval_mutex);                                       \
+    } else {                                                                     \
+      const int *axes = NULL;                                                    \
+      size_t axes_len = 0;                                                       \
+      if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;    \
+      int dummy = 0;                                                             \
+      pthread_mutex_lock(&g_eval_mutex);                                         \
+      status = MlxAxesFn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, keepdims, g_gpu_stream); \
+      pthread_mutex_unlock(&g_eval_mutex);                                       \
+    }                                                                            \
+    if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {                 \
+      if (out.ctx != NULL) mlx_array_free(out);                                  \
+      return NULL;                                                               \
+    }                                                                            \
+    return WrapMLXArray(env, out);                                               \
+  }
+
+DEFINE_REDUCE_OP(Export_Sum, mlx_sum, mlx_sum_axes)
+DEFINE_REDUCE_OP(Export_Mean, mlx_mean, mlx_mean_axes)
+DEFINE_REDUCE_OP(Export_Min, mlx_min, mlx_min_axes)
+DEFINE_REDUCE_OP(Export_Max, mlx_max, mlx_max_axes)
+
+#define DEFINE_MOMENT_REDUCE_OP(ExportName, MlxAllFn, MlxAxesFn)                 \
+  static napi_value ExportName(napi_env env, napi_callback_info info) {          \
+    napi_value args[4];                                                          \
+    if (!GetArgs(env, info, 4, args)) return NULL;                               \
+    if (!EnsureMetalReady(env)) return NULL;                                     \
+    mlx_array a;                                                                 \
+    if (!ExtractMLXArray(env, args[0], &a)) return NULL;                         \
+    bool keepdims = false;                                                       \
+    int32_t ddof = 0;                                                            \
+    if (napi_get_value_bool(env, args[2], &keepdims) != napi_ok ||               \
+        napi_get_value_int32(env, args[3], &ddof) != napi_ok || ddof < 0) {      \
+      return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Invalid keepDims or ddof argument"); \
+    }                                                                            \
+    napi_valuetype ax_type;                                                      \
+    napi_typeof(env, args[1], &ax_type);                                         \
+    mlx_array out = mlx_array_new();                                             \
+    int status = 0;                                                              \
+    if (ax_type == napi_null || ax_type == napi_undefined) {                     \
+      pthread_mutex_lock(&g_eval_mutex);                                         \
+      status = MlxAllFn(&out, a, keepdims, (int)ddof, g_gpu_stream);             \
+      pthread_mutex_unlock(&g_eval_mutex);                                       \
+    } else {                                                                     \
+      const int *axes = NULL;                                                    \
+      size_t axes_len = 0;                                                       \
+      if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;    \
+      int dummy = 0;                                                             \
+      pthread_mutex_lock(&g_eval_mutex);                                         \
+      status = MlxAxesFn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, keepdims, (int)ddof, g_gpu_stream); \
+      pthread_mutex_unlock(&g_eval_mutex);                                       \
+    }                                                                            \
+    if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {                 \
+      if (out.ctx != NULL) mlx_array_free(out);                                  \
+      return NULL;                                                               \
+    }                                                                            \
+    return WrapMLXArray(env, out);                                               \
+  }
+
+DEFINE_MOMENT_REDUCE_OP(Export_Var, mlx_var, mlx_var_axes)
+DEFINE_MOMENT_REDUCE_OP(Export_Std, mlx_std, mlx_std_axes)
+
+static napi_value Export_Norm(napi_env env, napi_callback_info info) {
+  napi_value args[4];
+  if (!GetArgs(env, info, 4, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  napi_valuetype ord_type, ax_type;
+  napi_typeof(env, args[1], &ord_type);
+  napi_typeof(env, args[2], &ax_type);
+
+  bool has_ord = (ord_type != napi_null && ord_type != napi_undefined);
+  double ord = 2.0;
+  if (has_ord && napi_get_value_double(env, args[1], &ord) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "norm ord must be a number");
+  }
+
+  const int *axes = NULL;
+  size_t axes_len = 0;
+  if (ax_type != napi_null && ax_type != napi_undefined) {
+    if (!ExtractRawInt32Array(env, args[2], &axes, &axes_len)) return NULL;
+  }
+
+  bool keepdims = false;
+  if (napi_get_value_bool(env, args[3], &keepdims) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "keepDims must be a boolean");
+  }
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  pthread_mutex_lock(&g_eval_mutex);
+  if (has_ord) {
+    status = mlx_linalg_norm(&out, a, ord, axes, axes_len, keepdims, g_gpu_stream);
+  } else {
+    status = mlx_linalg_norm_l2(&out, a, axes, axes_len, keepdims, g_gpu_stream);
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+#define DEFINE_ARG_REDUCE_OP(ExportName, MlxAllFn, MlxAxisFn)                    \
+  static napi_value ExportName(napi_env env, napi_callback_info info) {          \
+    napi_value args[3];                                                          \
+    if (!GetArgs(env, info, 3, args)) return NULL;                               \
+    if (!EnsureMetalReady(env)) return NULL;                                     \
+    mlx_array a;                                                                 \
+    if (!ExtractMLXArray(env, args[0], &a)) return NULL;                         \
+    bool keepdims = false;                                                       \
+    if (napi_get_value_bool(env, args[2], &keepdims) != napi_ok) {               \
+      return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "keepDims must be a boolean"); \
+    }                                                                            \
+    napi_valuetype ax_type;                                                      \
+    napi_typeof(env, args[1], &ax_type);                                         \
+    mlx_array out = mlx_array_new();                                             \
+    int status = 0;                                                              \
+    if (ax_type == napi_null || ax_type == napi_undefined) {                     \
+      pthread_mutex_lock(&g_eval_mutex);                                         \
+      status = MlxAllFn(&out, a, keepdims, g_gpu_stream);                        \
+      pthread_mutex_unlock(&g_eval_mutex);                                       \
+    } else {                                                                     \
+      int32_t axis = 0;                                                          \
+      if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {                \
+        return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "axis must be an integer"); \
+      }                                                                          \
+      pthread_mutex_lock(&g_eval_mutex);                                         \
+      status = MlxAxisFn(&out, a, (int)axis, keepdims, g_gpu_stream);            \
+      pthread_mutex_unlock(&g_eval_mutex);                                       \
+    }                                                                            \
+    if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {                 \
+      if (out.ctx != NULL) mlx_array_free(out);                                  \
+      return NULL;                                                               \
+    }                                                                            \
+    return WrapMLXArray(env, out);                                               \
+  }
+
+DEFINE_ARG_REDUCE_OP(Export_Argmax, mlx_argmax, mlx_argmax_axis)
+DEFINE_ARG_REDUCE_OP(Export_Argmin, mlx_argmin, mlx_argmin_axis)
+
+// ============================================================================
 // 6. MODULE INITIALIZATION (STRICTLY LAZY — NO METAL CALLS, NO CHDIR)
 // ============================================================================
 
@@ -1610,7 +1892,44 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("concat", Export_Concat),
     MLX_METHOD("stack", Export_Stack),
     MLX_METHOD("splitEqual", Export_SplitEqual),
-    MLX_METHOD("splitSections", Export_SplitSections)
+    MLX_METHOD("splitSections", Export_SplitSections),
+
+    MLX_METHOD("add", Export_Add),
+    MLX_METHOD("sub", Export_Sub),
+    MLX_METHOD("mul", Export_Mul),
+    MLX_METHOD("div", Export_Div),
+    MLX_METHOD("pow", Export_Pow),
+    MLX_METHOD("minimum", Export_Minimum),
+    MLX_METHOD("maximum", Export_Maximum),
+    MLX_METHOD("equal", Export_Equal),
+    MLX_METHOD("notEqual", Export_NotEqual),
+    MLX_METHOD("less", Export_Less),
+    MLX_METHOD("lessEqual", Export_LessEqual),
+    MLX_METHOD("greater", Export_Greater),
+    MLX_METHOD("greaterEqual", Export_GreaterEqual),
+
+    MLX_METHOD("neg", Export_Neg),
+    MLX_METHOD("abs", Export_Abs),
+    MLX_METHOD("sqrt", Export_Sqrt),
+    MLX_METHOD("rsqrt", Export_Rsqrt),
+    MLX_METHOD("square", Export_Square),
+    MLX_METHOD("exp", Export_Exp),
+    MLX_METHOD("log", Export_Log),
+    MLX_METHOD("sin", Export_Sin),
+    MLX_METHOD("cos", Export_Cos),
+
+    MLX_METHOD("where", Export_Where),
+    MLX_METHOD("clip", Export_Clip),
+
+    MLX_METHOD("sum", Export_Sum),
+    MLX_METHOD("mean", Export_Mean),
+    MLX_METHOD("min", Export_Min),
+    MLX_METHOD("max", Export_Max),
+    MLX_METHOD("variance", Export_Var),
+    MLX_METHOD("std", Export_Std),
+    MLX_METHOD("norm", Export_Norm),
+    MLX_METHOD("argmax", Export_Argmax),
+    MLX_METHOD("argmin", Export_Argmin)
   };
 
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

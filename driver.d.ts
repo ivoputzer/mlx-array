@@ -87,6 +87,62 @@ export interface MLXDriver {
   stack (handles: NativeArrayHandle[], axis: number): NativeArrayHandle
   splitEqual (handle: NativeArrayHandle, numSplits: number, axis: number): NativeArrayHandle[]
   splitSections (handle: NativeArrayHandle, indices: Int32Array, axis: number): NativeArrayHandle[]
+
+  add (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  sub (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  mul (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  div (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  pow (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  minimum (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  maximum (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  equal (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  notEqual (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  less (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  lessEqual (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  greater (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  greaterEqual (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+
+  neg (a: NativeArrayHandle): NativeArrayHandle
+  abs (a: NativeArrayHandle): NativeArrayHandle
+  sqrt (a: NativeArrayHandle): NativeArrayHandle
+  rsqrt (a: NativeArrayHandle): NativeArrayHandle
+  square (a: NativeArrayHandle): NativeArrayHandle
+  exp (a: NativeArrayHandle): NativeArrayHandle
+  log (a: NativeArrayHandle): NativeArrayHandle
+  sin (a: NativeArrayHandle): NativeArrayHandle
+  cos (a: NativeArrayHandle): NativeArrayHandle
+
+  where (cond: NativeArrayHandle, x: NativeArrayHandle, y: NativeArrayHandle): NativeArrayHandle
+  clip (
+    a: NativeArrayHandle,
+    min: NativeArrayHandle | null,
+    max: NativeArrayHandle | null
+  ): NativeArrayHandle
+
+  sum (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
+  mean (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
+  min (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
+  max (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
+  variance (
+    a: NativeArrayHandle,
+    axes: Int32Array | null,
+    keepDims: boolean,
+    ddof: number
+  ): NativeArrayHandle
+  std (
+    a: NativeArrayHandle,
+    axes: Int32Array | null,
+    keepDims: boolean,
+    ddof: number
+  ): NativeArrayHandle
+  norm (
+    a: NativeArrayHandle,
+    ord: number | null,
+    axes: Int32Array | null,
+    keepDims: boolean
+  ): NativeArrayHandle
+  argmax (a: NativeArrayHandle, axis: number | null, keepDims: boolean): NativeArrayHandle
+  argmin (a: NativeArrayHandle, axis: number | null, keepDims: boolean): NativeArrayHandle
 }
 
 declare const driver: MLXDriver

@@ -43,6 +43,27 @@ export interface AxisOption {
   axis?: number | null
 }
 
+export interface ReductionOptions {
+  axis?: number | readonly number[] | Int32Array | null
+  keepDims?: boolean
+}
+
+export interface MomentReductionOptions extends ReductionOptions {
+  ddof?: number
+}
+
+export interface NormOptions extends ReductionOptions {
+  ord?: number
+}
+
+export interface ArgReductionOptions {
+  axis?: number | null
+  keepDims?: boolean
+}
+
+export type ScalarLike = number | boolean | bigint
+export type TensorOrScalar = MLXArray | ScalarLike
+
 export interface EvalAsyncOptions {
   signal?: AbortSignal
 }
@@ -95,6 +116,30 @@ export declare class MLXArray extends MLXResource {
     indicesOrSections: number | readonly number[] | Int32Array,
     options?: AxisOption | number
   ): MLXArray[]
+  add (other: TensorOrScalar): MLXArray
+  sub (other: TensorOrScalar): MLXArray
+  mul (other: TensorOrScalar): MLXArray
+  div (other: TensorOrScalar): MLXArray
+  pow (other: TensorOrScalar): MLXArray
+  neg (): MLXArray
+  abs (): MLXArray
+  sqrt (): MLXArray
+  rsqrt (): MLXArray
+  square (): MLXArray
+  exp (): MLXArray
+  log (): MLXArray
+  sin (): MLXArray
+  cos (): MLXArray
+  clip (min?: TensorOrScalar | null, max?: TensorOrScalar | null): MLXArray
+  sum (options?: ReductionOptions | number | readonly number[]): MLXArray
+  mean (options?: ReductionOptions | number | readonly number[]): MLXArray
+  min (options?: ReductionOptions | number | readonly number[]): MLXArray
+  max (options?: ReductionOptions | number | readonly number[]): MLXArray
+  variance (options?: MomentReductionOptions | number | readonly number[]): MLXArray
+  std (options?: MomentReductionOptions | number | readonly number[]): MLXArray
+  norm (options?: NormOptions | number | readonly number[]): MLXArray
+  argmax (options?: ArgReductionOptions | number): MLXArray
+  argmin (options?: ArgReductionOptions | number): MLXArray
   toTypedArray (): ReadbackTypedArray
   toFloat32Array (): Float32Array
   item (): number | boolean | bigint
@@ -129,6 +174,52 @@ export declare function split (
   options?: AxisOption | number
 ): MLXArray[]
 
+export declare function add (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function sub (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function mul (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function div (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function pow (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function minimum (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function maximum (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function equal (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function notEqual (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function less (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function lessEqual (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function greater (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+export declare function greaterEqual (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+
+export declare function neg (a: MLXArray): MLXArray
+export declare function abs (a: MLXArray): MLXArray
+export declare function sqrt (a: MLXArray): MLXArray
+export declare function rsqrt (a: MLXArray): MLXArray
+export declare function square (a: MLXArray): MLXArray
+export declare function exp (a: MLXArray): MLXArray
+export declare function log (a: MLXArray): MLXArray
+export declare function sin (a: MLXArray): MLXArray
+export declare function cos (a: MLXArray): MLXArray
+
+export declare function where (
+  condition: TensorOrScalar,
+  x: TensorOrScalar,
+  y: TensorOrScalar
+): MLXArray
+export declare function clip (
+  a: MLXArray,
+  min?: TensorOrScalar | null,
+  max?: TensorOrScalar | null
+): MLXArray
+
+export declare function sum (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
+export declare function mean (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
+export declare function min (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
+export declare function max (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
+export declare function variance (a: MLXArray, options?: MomentReductionOptions | number | readonly number[]): MLXArray
+export { variance as var }
+export declare function std (a: MLXArray, options?: MomentReductionOptions | number | readonly number[]): MLXArray
+export declare function norm (a: MLXArray, options?: NormOptions | number | readonly number[]): MLXArray
+export declare function argmax (a: MLXArray, options?: ArgReductionOptions | number): MLXArray
+export declare function argmin (a: MLXArray, options?: ArgReductionOptions | number): MLXArray
+
 export declare function evalSync (...arrays: Array<MLXArray | MLXArray[]>): void
 export declare function evalAsync (
   ...args: Array<MLXArray | MLXArray[] | EvalAsyncOptions>
@@ -138,9 +229,9 @@ export declare function isMLXArray (value: unknown): value is MLXArray
 export declare function tidy<T> (fn: () => T): T
 export declare function keep<T extends MLXArray> (tensor: T): T
 
-export declare function scalar (value: number | boolean | bigint, options?: DTypeOptions | DTypeName): MLXArray
+export declare function scalar (value: ScalarLike, options?: DTypeOptions | DTypeName): MLXArray
 export declare function array (
-  input: ArrayBufferView | unknown[] | number | boolean | bigint,
+  input: ArrayBufferView | unknown[] | ScalarLike,
   shapeOrOptions?: readonly number[] | Int32Array | DTypeOptions | DTypeName,
   options?: DTypeOptions | DTypeName
 ): MLXArray
@@ -148,7 +239,7 @@ export declare function zeros (shape: readonly number[] | Int32Array, options?: 
 export declare function ones (shape: readonly number[] | Int32Array, options?: DTypeOptions | DTypeName): MLXArray
 export declare function full (
   shape: readonly number[] | Int32Array,
-  fillValue: number | boolean | bigint | MLXArray,
+  fillValue: ScalarLike | MLXArray,
   options?: DTypeOptions | DTypeName
 ): MLXArray
 export declare function arange (
