@@ -233,4 +233,4 @@ import { loadSafetensors, saveSafetensors, slice } from 'mlx-array'
 
 ## License
 
-[0BSD](./LICENSE)
+[MIT](./LICENSE)

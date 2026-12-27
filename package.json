@@ -3,7 +3,7 @@
   "version": "0.1.0-draft.0",
   "description": "Zero-dependency Apple Silicon tensor and matrix math for Node.js via MLX Metal GPU and N-API v8.",
   "type": "module",
-  "license": "0BSD",
+  "license": "MIT",
   "author": "Ivo von Putzer Reibegg <ivo.putzer@gmail.com> (https://github.com/ivoputzer)",
   "os": [
     "darwin"

@@ -9,7 +9,7 @@ describe('package scaffold invariants', () => {
   it('enforces zero runtime dependencies and ESM module mode', () => {
     assert.equal(pkg.name, 'mlx-array')
     assert.equal(pkg.type, 'module')
-    assert.equal(pkg.license, '0BSD')
+    assert.equal(pkg.license, 'MIT')
     assert.deepEqual(pkg.dependencies, {})
   })
 
