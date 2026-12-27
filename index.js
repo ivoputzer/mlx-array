@@ -15,7 +15,10 @@ export {
   full,
   arange,
   linspace,
-  eye
+  eye,
+  createAlignedBuffer,
+  createAlignedFloat32Array,
+  fromBufferZeroCopy
 } from './lib/create.js'
 export {
   reshape,
@@ -65,6 +68,18 @@ export {
   argmax,
   argmin
 } from './lib/ops.js'
+export {
+  matmul,
+  dot,
+  softmax,
+  logSoftmax,
+  topK,
+  l2Normalize,
+  cosineSimilarity,
+  meanPool,
+  clsPool,
+  prepareImageTensor
+} from './lib/nn.js'
 export {
   isMetalAvailable,
   deviceInfo,

@@ -1826,6 +1826,418 @@ DEFINE_ARG_REDUCE_OP(Export_Argmax, mlx_argmax, mlx_argmax_axis)
 DEFINE_ARG_REDUCE_OP(Export_Argmin, mlx_argmin, mlx_argmin_axis)
 
 // ============================================================================
+// 9. MILESTONE 6 EXPORTS: LINALG, SOFTMAX/TOPK & 16KB ZERO-COPY BUFFER PINNING
+// ============================================================================
+
+#define APPLE_SILICON_PAGE_SIZE 16384u
+
+static napi_value Export_Matmul(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a, b;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+  if (!ExtractMLXArray(env, args[1], &b)) return NULL;
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_matmul(&out, a, b, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Softmax(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  bool precise = true;
+  if (napi_get_value_bool(env, args[2], &precise) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "precise must be a boolean");
+  }
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_softmax(&out, a, precise, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    const int *axes = NULL;
+    size_t axes_len = 0;
+    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
+    int dummy = 0;
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_softmax_axes(&out, a, axes_len > 0 ? axes : &dummy, axes_len, precise, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_LogSoftmax(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  // Shift by max(a) first so large logits (e.g. 1000.0) retain full 24-bit float32 mantissa precision!
+  mlx_array max_a = mlx_array_new();
+  mlx_array shifted = mlx_array_new();
+  mlx_array lse = mlx_array_new();
+  mlx_array out = mlx_array_new();
+  int status = 0;
+
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_max(&max_a, a, true, g_gpu_stream);
+    if (status == 0) status = mlx_subtract(&shifted, a, max_a, g_gpu_stream);
+    if (status == 0) status = mlx_logsumexp(&lse, shifted, true, g_gpu_stream);
+    if (status == 0) status = mlx_subtract(&out, shifted, lse, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    const int *axes = NULL;
+    size_t axes_len = 0;
+    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
+    int dummy = 0;
+    const int *safe_axes = axes_len > 0 ? axes : &dummy;
+    pthread_mutex_lock(&g_eval_mutex);
+    status = mlx_max_axes(&max_a, a, safe_axes, axes_len, true, g_gpu_stream);
+    if (status == 0) status = mlx_subtract(&shifted, a, max_a, g_gpu_stream);
+    if (status == 0) status = mlx_logsumexp_axes(&lse, shifted, safe_axes, axes_len, true, g_gpu_stream);
+    if (status == 0) status = mlx_subtract(&out, shifted, lse, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (max_a.ctx != NULL) mlx_array_free(max_a);
+  if (shifted.ctx != NULL) mlx_array_free(shifted);
+  if (lse.ctx != NULL) mlx_array_free(lse);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_TopK(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  int32_t k = 0;
+  int32_t axis = 0;
+  if (napi_get_value_int32(env, args[1], &k) != napi_ok ||
+      napi_get_value_int32(env, args[2], &axis) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "topK requires integer k and axis");
+  }
+
+  size_t ndim = mlx_array_ndim(a);
+  if (ndim == 0 || axis < 0 || (size_t)axis >= ndim) {
+    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "topK axis is out of bounds");
+  }
+
+  int axis_dim = mlx_array_dim(a, (int)axis);
+  if (k <= 0 || k > axis_dim) {
+    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "topK k must be in range [1, axisSize]");
+  }
+
+  mlx_array values = mlx_array_new();
+  mlx_array indices = mlx_array_new();
+  int status = 0;
+
+  pthread_mutex_lock(&g_eval_mutex);
+  if (k == 1) {
+    mlx_array raw_idx = mlx_array_new();
+    status = mlx_argmax_axis(&raw_idx, a, (int)axis, true, g_gpu_stream);
+    if (status == 0) status = mlx_astype(&indices, raw_idx, MLX_INT32, g_gpu_stream);
+    if (status == 0) status = mlx_take_along_axis(&values, a, indices, (int)axis, g_gpu_stream);
+    if (raw_idx.ctx != NULL) mlx_array_free(raw_idx);
+  } else if (k == axis_dim) {
+    mlx_array asc_idx = mlx_array_new();
+    mlx_array desc_idx = mlx_array_new();
+    status = mlx_argsort_axis(&asc_idx, a, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_flip_axis(&desc_idx, asc_idx, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_astype(&indices, desc_idx, MLX_INT32, g_gpu_stream);
+    if (status == 0) status = mlx_take_along_axis(&values, a, indices, (int)axis, g_gpu_stream);
+    if (asc_idx.ctx != NULL) mlx_array_free(asc_idx);
+    if (desc_idx.ctx != NULL) mlx_array_free(desc_idx);
+  } else {
+    // O(N) partition of top-k into [axis_dim - k .. axis_dim], then O(K log K) descending sort on the K slice
+    mlx_array part_idx = mlx_array_new();
+    mlx_array part_top_idx = mlx_array_new();
+    mlx_array top_unsorted = mlx_array_new();
+    mlx_array local_asc = mlx_array_new();
+    mlx_array local_desc = mlx_array_new();
+    mlx_array sorted_idx_raw = mlx_array_new();
+
+    const int *shape = mlx_array_shape(a);
+    int *start = (int *)malloc(sizeof(int) * ndim);
+    int *stop = (int *)malloc(sizeof(int) * ndim);
+    int *strides = (int *)malloc(sizeof(int) * ndim);
+
+    if (start == NULL || stop == NULL || strides == NULL) {
+      free(start);
+      free(stop);
+      free(strides);
+      pthread_mutex_unlock(&g_eval_mutex);
+      return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory in topK");
+    }
+
+    for (size_t d = 0; d < ndim; d++) {
+      start[d] = ((int)d == axis) ? (axis_dim - (int)k) : 0;
+      stop[d] = shape[d];
+      strides[d] = 1;
+    }
+
+    status = mlx_argpartition_axis(&part_idx, a, axis_dim - (int)k, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_slice(&part_top_idx, part_idx, start, ndim, stop, ndim, strides, ndim, g_gpu_stream);
+    if (status == 0) status = mlx_take_along_axis(&top_unsorted, a, part_top_idx, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_argsort_axis(&local_asc, top_unsorted, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_flip_axis(&local_desc, local_asc, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_take_along_axis(&values, top_unsorted, local_desc, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_take_along_axis(&sorted_idx_raw, part_top_idx, local_desc, (int)axis, g_gpu_stream);
+    if (status == 0) status = mlx_astype(&indices, sorted_idx_raw, MLX_INT32, g_gpu_stream);
+
+    free(start);
+    free(stop);
+    free(strides);
+    if (part_idx.ctx != NULL) mlx_array_free(part_idx);
+    if (part_top_idx.ctx != NULL) mlx_array_free(part_top_idx);
+    if (top_unsorted.ctx != NULL) mlx_array_free(top_unsorted);
+    if (local_asc.ctx != NULL) mlx_array_free(local_asc);
+    if (local_desc.ctx != NULL) mlx_array_free(local_desc);
+    if (sorted_idx_raw.ctx != NULL) mlx_array_free(sorted_idx_raw);
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
+    if (values.ctx != NULL) mlx_array_free(values);
+    if (indices.ctx != NULL) mlx_array_free(indices);
+    return NULL;
+  }
+
+  napi_value val_ext = WrapMLXArray(env, values);
+  if (val_ext == NULL) {
+    mlx_array_free(indices);
+    return NULL;
+  }
+  napi_value idx_ext = WrapMLXArray(env, indices);
+  if (idx_ext == NULL) {
+    return NULL;
+  }
+
+  napi_value res;
+  napi_create_object(env, &res);
+  napi_set_named_property(env, res, "values", val_ext);
+  napi_set_named_property(env, res, "indices", idx_ext);
+  return res;
+}
+
+static void GC_FinalizeAlignedBuffer(napi_env env, void *finalize_data, void *finalize_hint) {
+  size_t aligned_bytes = (size_t)finalize_hint;
+  free(finalize_data);
+  if (aligned_bytes > 0) {
+    int64_t adj = 0;
+    napi_adjust_external_memory(env, -(int64_t)aligned_bytes, &adj);
+  }
+}
+
+static napi_value Export_AllocateAlignedBuffer(napi_env env, napi_callback_info info) {
+  size_t requested_bytes = 0;
+  if (!ExtractByteLimitArg(env, info, &requested_bytes)) return NULL;
+
+  size_t aligned_bytes = requested_bytes > 0
+    ? ((requested_bytes + APPLE_SILICON_PAGE_SIZE - 1u) / APPLE_SILICON_PAGE_SIZE) * APPLE_SILICON_PAGE_SIZE
+    : 0;
+
+  napi_value ab = NULL;
+  bool is_page_aligned = false;
+
+  if (aligned_bytes > 0) {
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, APPLE_SILICON_PAGE_SIZE, aligned_bytes) == 0 && ptr != NULL) {
+      memset(ptr, 0, aligned_bytes);
+      napi_status st = napi_create_external_arraybuffer(
+        env,
+        ptr,
+        aligned_bytes,
+        GC_FinalizeAlignedBuffer,
+        (void *)aligned_bytes,
+        &ab
+      );
+      if (st == napi_ok) {
+        int64_t adj = 0;
+        napi_adjust_external_memory(env, (int64_t)aligned_bytes, &adj);
+        is_page_aligned = true;
+      } else {
+        // Fallback when V8 memory cage / V8_ENABLE_SANDBOX disallows external ArrayBuffers
+        free(ptr);
+        ab = NULL;
+      }
+    }
+  }
+
+  if (ab == NULL) {
+    void *v8_ptr = NULL;
+    if (napi_create_arraybuffer(env, requested_bytes, &v8_ptr, &ab) != napi_ok) {
+      return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to allocate ArrayBuffer");
+    }
+    is_page_aligned =
+      requested_bytes > 0 &&
+      v8_ptr != NULL &&
+      (((uintptr_t)v8_ptr % APPLE_SILICON_PAGE_SIZE) == 0) &&
+      ((requested_bytes % APPLE_SILICON_PAGE_SIZE) == 0);
+    aligned_bytes = requested_bytes;
+  }
+
+  napi_value res, flag_val;
+  napi_create_object(env, &res);
+  napi_set_named_property(env, res, "buffer", ab);
+  napi_get_boolean(env, is_page_aligned, &flag_val);
+  napi_set_named_property(env, res, "isPageAligned", flag_val);
+  SetObjectDouble(env, res, "byteLength", (double)requested_bytes);
+  SetObjectDouble(env, res, "alignedByteLength", (double)aligned_bytes);
+  return res;
+}
+
+typedef struct {
+  napi_ref buffer_ref;
+  napi_threadsafe_function tsfn;
+} ZeroCopyPin;
+
+static void V8_ReleaseZeroCopyPin(napi_env env, napi_value js_cb, void *context, void *data) {
+  (void)js_cb;
+  (void)context;
+  ZeroCopyPin *pin = (ZeroCopyPin *)data;
+  if (pin == NULL) return;
+  if (env != NULL && pin->buffer_ref != NULL) {
+    napi_delete_reference(env, pin->buffer_ref);
+    pin->buffer_ref = NULL;
+  }
+  if (pin->tsfn != NULL) {
+    napi_release_threadsafe_function(pin->tsfn, napi_tsfn_release);
+    pin->tsfn = NULL;
+  }
+  free(pin);
+}
+
+static void MLX_ZeroCopyDeleter(void *payload) {
+  ZeroCopyPin *pin = (ZeroCopyPin *)payload;
+  if (pin == NULL) return;
+  if (pin->tsfn != NULL) {
+    if (napi_call_threadsafe_function(pin->tsfn, pin, napi_tsfn_nonblocking) == napi_ok) {
+      return;
+    }
+  }
+  free(pin);
+}
+
+static napi_value Export_FromBufferZeroCopy(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  napi_typedarray_type ta_type;
+  size_t length = 0;
+  void *data = NULL;
+  napi_value arraybuffer;
+  size_t byte_offset = 0;
+  if (napi_get_typedarray_info(env, args[0], &ta_type, &length, &data, &arraybuffer, &byte_offset) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "First argument must be a TypedArray");
+  }
+  if (ta_type == napi_float64_array) {
+    return ThrowMLXError(env, "MLX_ERR_FLOAT64_UNSUPPORTED", "Metal GPU does not support Float64Array");
+  }
+
+  const int *shape = NULL;
+  int ndim = 0;
+  size_t expected_size = 0;
+  if (!ExtractShapeInt32(env, args[1], &shape, &ndim, &expected_size)) return NULL;
+  if (length != expected_size) {
+    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "TypedArray length does not match shape product");
+  }
+
+  mlx_dtype dtype;
+  if (!ExtractDtypeArg(env, args[2], &dtype)) return NULL;
+
+  size_t itemsize = mlx_dtype_size(dtype);
+  size_t nbytes = length * itemsize;
+  void *raw_ptr = (data != NULL && length > 0) ? (void *)((char *)data + byte_offset) : NULL;
+
+  bool can_zero_copy =
+    raw_ptr != NULL &&
+    nbytes > 0 &&
+    (((uintptr_t)raw_ptr % APPLE_SILICON_PAGE_SIZE) == 0) &&
+    ((nbytes % APPLE_SILICON_PAGE_SIZE) == 0);
+
+  int empty_shape_dummy = 0;
+  const int *safe_shape = ndim > 0 ? shape : &empty_shape_dummy;
+  mlx_array arr = mlx_array_new();
+  bool is_zero_copy = false;
+
+  if (can_zero_copy) {
+    ZeroCopyPin *pin = (ZeroCopyPin *)calloc(1, sizeof(ZeroCopyPin));
+    if (pin != NULL) {
+      napi_value res_name;
+      napi_create_string_utf8(env, "mlx-array:zeroCopyPin", NAPI_AUTO_LENGTH, &res_name);
+      if (napi_create_reference(env, arraybuffer, 1, &pin->buffer_ref) == napi_ok &&
+          napi_create_threadsafe_function(env, NULL, NULL, res_name, 0, 1, NULL, NULL, NULL, V8_ReleaseZeroCopyPin, &pin->tsfn) == napi_ok) {
+        // Unref TSFN so an alive zero-copy tensor never blocks Node process exit
+        napi_unref_threadsafe_function(env, pin->tsfn);
+        arr = mlx_array_new_data_managed_payload(raw_ptr, safe_shape, ndim, dtype, pin, MLX_ZeroCopyDeleter);
+        if (arr.ctx != NULL && !tls_has_error) {
+          is_zero_copy = (mlx_array_data_uint8(arr) == (const uint8_t *)raw_ptr);
+        }
+      } else {
+        if (pin->buffer_ref != NULL) napi_delete_reference(env, pin->buffer_ref);
+        free(pin);
+      }
+    }
+  }
+
+  if (arr.ctx == NULL && !tls_has_error) {
+    uint64_t dummy_data = 0;
+    const void *safe_ptr = raw_ptr != NULL ? (const void *)raw_ptr : (const void *)&dummy_data;
+    arr = mlx_array_new_data(safe_ptr, safe_shape, ndim, dtype);
+    is_zero_copy = false;
+  }
+
+  napi_value handle = WrapMLXArray(env, arr);
+  if (handle == NULL) return NULL;
+
+  napi_value out, flag_val;
+  napi_create_object(env, &out);
+  napi_set_named_property(env, out, "handle", handle);
+  napi_get_boolean(env, is_zero_copy, &flag_val);
+  napi_set_named_property(env, out, "isZeroCopy", flag_val);
+  return out;
+}
+
+// ============================================================================
 // 6. MODULE INITIALIZATION (STRICTLY LAZY — NO METAL CALLS, NO CHDIR)
 // ============================================================================
 
@@ -1929,7 +2341,14 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("std", Export_Std),
     MLX_METHOD("norm", Export_Norm),
     MLX_METHOD("argmax", Export_Argmax),
-    MLX_METHOD("argmin", Export_Argmin)
+    MLX_METHOD("argmin", Export_Argmin),
+
+    MLX_METHOD("matmul", Export_Matmul),
+    MLX_METHOD("softmax", Export_Softmax),
+    MLX_METHOD("logSoftmax", Export_LogSoftmax),
+    MLX_METHOD("topK", Export_TopK),
+    MLX_METHOD("allocateAlignedBuffer", Export_AllocateAlignedBuffer),
+    MLX_METHOD("fromBufferZeroCopy", Export_FromBufferZeroCopy)
   };
 
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

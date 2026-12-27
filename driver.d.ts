@@ -17,6 +17,23 @@ export interface RawMemorySnapshot {
 
 export type NativeArrayHandle = object
 
+export interface RawTopKResult {
+  values: NativeArrayHandle
+  indices: NativeArrayHandle
+}
+
+export interface RawAlignedBufferResult {
+  buffer: ArrayBuffer
+  isPageAligned: boolean
+  byteLength: number
+  alignedByteLength: number
+}
+
+export interface RawZeroCopyResult {
+  handle: NativeArrayHandle
+  isZeroCopy: boolean
+}
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -143,6 +160,17 @@ export interface MLXDriver {
   ): NativeArrayHandle
   argmax (a: NativeArrayHandle, axis: number | null, keepDims: boolean): NativeArrayHandle
   argmin (a: NativeArrayHandle, axis: number | null, keepDims: boolean): NativeArrayHandle
+
+  matmul (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  softmax (a: NativeArrayHandle, axes: Int32Array | null, precise: boolean): NativeArrayHandle
+  logSoftmax (a: NativeArrayHandle, axes: Int32Array | null): NativeArrayHandle
+  topK (a: NativeArrayHandle, k: number, axis: number): RawTopKResult
+  allocateAlignedBuffer (byteLength: number): RawAlignedBufferResult
+  fromBufferZeroCopy (
+    data: ArrayBufferView,
+    shape: Int32Array,
+    dtypeCode: number
+  ): RawZeroCopyResult
 }
 
 declare const driver: MLXDriver

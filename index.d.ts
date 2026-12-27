@@ -61,6 +61,53 @@ export interface ArgReductionOptions {
   keepDims?: boolean
 }
 
+export interface SoftmaxOptions {
+  axis?: number | readonly number[] | Int32Array | null
+  precise?: boolean
+}
+
+export interface L2NormalizeOptions {
+  axis?: number | readonly number[] | Int32Array | null
+  eps?: number
+}
+
+export interface CosineSimilarityOptions {
+  normalized?: boolean
+  eps?: number
+}
+
+export interface MeanPoolOptions {
+  eps?: number
+}
+
+export type ImageLayout = 'NCHW' | 'NHWC' | 'CHW' | 'HWC'
+
+export interface PrepareImageOptions {
+  width: number
+  height: number
+  channels?: 1 | 3 | 4
+  mean?: readonly number[] | null
+  std?: readonly number[] | null
+  layout?: ImageLayout
+  dtype?: DTypeName
+}
+
+export interface TopKResult {
+  values: MLXArray
+  indices: MLXArray
+}
+
+export interface AlignedBufferResult {
+  buffer: ArrayBuffer
+  isPageAligned: boolean
+  byteLength: number
+  alignedByteLength: number
+}
+
+export type AlignedFloat32Array = Float32Array & {
+  readonly isPageAligned: boolean
+}
+
 export type ScalarLike = number | boolean | bigint
 export type TensorOrScalar = MLXArray | ScalarLike
 
@@ -88,6 +135,8 @@ export declare class MLXResource {
 }
 
 export declare class MLXArray extends MLXResource {
+  constructor (ref: object, options?: { isZeroCopy?: boolean })
+  readonly isZeroCopy: boolean
   readonly shape: number[]
   readonly ndim: number
   readonly dtype: DTypeName
@@ -140,6 +189,9 @@ export declare class MLXArray extends MLXResource {
   norm (options?: NormOptions | number | readonly number[]): MLXArray
   argmax (options?: ArgReductionOptions | number): MLXArray
   argmin (options?: ArgReductionOptions | number): MLXArray
+  matmul (other: MLXArray): MLXArray
+  softmax (options?: SoftmaxOptions | number): MLXArray
+  logSoftmax (options?: SoftmaxOptions | number): MLXArray
   toTypedArray (): ReadbackTypedArray
   toFloat32Array (): Float32Array
   item (): number | boolean | bigint
@@ -219,6 +271,36 @@ export declare function std (a: MLXArray, options?: MomentReductionOptions | num
 export declare function norm (a: MLXArray, options?: NormOptions | number | readonly number[]): MLXArray
 export declare function argmax (a: MLXArray, options?: ArgReductionOptions | number): MLXArray
 export declare function argmin (a: MLXArray, options?: ArgReductionOptions | number): MLXArray
+
+export declare function matmul (a: MLXArray, b: MLXArray): MLXArray
+export declare function dot (a: MLXArray, b: MLXArray): MLXArray
+export declare function softmax (a: MLXArray, options?: SoftmaxOptions | number): MLXArray
+export declare function logSoftmax (a: MLXArray, options?: SoftmaxOptions | number): MLXArray
+export declare function topK (a: MLXArray, k: number, options?: AxisOption | number): TopKResult
+export declare function l2Normalize (x: MLXArray, options?: L2NormalizeOptions | number): MLXArray
+export declare function cosineSimilarity (
+  a: MLXArray,
+  b: MLXArray,
+  options?: CosineSimilarityOptions
+): MLXArray
+export declare function meanPool (
+  hiddenStates: MLXArray,
+  attentionMask?: MLXArray | readonly number[] | readonly number[][] | null,
+  options?: MeanPoolOptions
+): MLXArray
+export declare function clsPool (hiddenStates: MLXArray): MLXArray
+export declare function prepareImageTensor (
+  pixels: Uint8Array | Uint8ClampedArray | MLXArray,
+  options: PrepareImageOptions
+): MLXArray
+
+export declare function createAlignedBuffer (byteLength: number): AlignedBufferResult
+export declare function createAlignedFloat32Array (length: number): AlignedFloat32Array
+export declare function fromBufferZeroCopy (
+  input: ArrayBufferView,
+  shapeOrOptions?: readonly number[] | Int32Array | DTypeOptions | DTypeName,
+  options?: DTypeOptions | DTypeName
+): MLXArray
 
 export declare function evalSync (...arrays: Array<MLXArray | MLXArray[]>): void
 export declare function evalAsync (
