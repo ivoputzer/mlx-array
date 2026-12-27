@@ -1,0 +1,513 @@
+import { describe, it, mock, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import driver from '../../driver.js'
+import { DTYPE_TO_CODE } from '../../lib/dtype.js'
+import {
+  rfft,
+  rfftMagnitude,
+  irfft,
+  hannWindow,
+  stftMagnitude
+} from '../../lib/fft.js'
+import {
+  conv1d,
+  conv2d
+} from '../../lib/conv.js'
+import {
+  MLXError,
+  ERR_CODES,
+  zeros,
+  ones,
+  tidy,
+  asyncTidy
+} from '../../index.js'
+
+function installFftConvMock () {
+  const handles = new Map()
+  const calls = []
+  let nextId = 1
+
+  const make = (shape, dtypeCode = DTYPE_TO_CODE.float32) => {
+    const h = { id: nextId++ }
+    handles.set(h, { alive: true, shape: [...shape], dtypeCode })
+    return h
+  }
+
+  const live = h => {
+    const e = handles.get(h)
+    if (!e || !e.alive) {
+      const err = new Error('Disposed')
+      err.code = 'MLX_ERR_DISPOSED'
+      throw err
+    }
+    return e
+  }
+
+  const countAlive = () => [...handles.values()].filter(e => e.alive).length
+
+  mock.method(driver, 'freeArray', h => {
+    const e = handles.get(h)
+    if (!e || !e.alive) return false
+    e.alive = false
+    return true
+  })
+  mock.method(driver, 'arrayShape', h => [...live(h).shape])
+  mock.method(driver, 'arrayDtype', h => live(h).dtypeCode)
+  mock.method(driver, 'arraySize', h => live(h).shape.reduce((a, b) => a * b, 1))
+  mock.method(driver, 'arrayItemsize', () => 4)
+  mock.method(driver, 'arrayNbytes', h => live(h).shape.reduce((a, b) => a * b, 1) * 4)
+
+  mock.method(driver, 'zeros', (s, c) => make(Array.from(s), c))
+  mock.method(driver, 'ones', (s, c) => make(Array.from(s), c))
+  mock.method(driver, 'arange', (start, stop, step, c) => {
+    const len = Math.max(0, Math.ceil((stop - start) / step))
+    return make([len], c)
+  })
+  mock.method(driver, 'fromTypedArray', (_v, s, _sc, tc) => make(Array.from(s), tc))
+  mock.method(driver, 'fromScalarFloat', (_v, c) => make([], c))
+  mock.method(driver, 'fromScalarInt', (_v, c) => make([], c))
+  mock.method(driver, 'fromScalarBool', (_v, c) => make([], c))
+  mock.method(driver, 'astype', (h, tc) => make(live(h).shape, tc))
+  mock.method(driver, 'cos', h => make(live(h).shape, live(h).dtypeCode))
+
+  for (const binOp of ['add', 'sub', 'mul', 'div']) {
+    mock.method(driver, binOp, (aH, bH) => {
+      const aE = live(aH)
+      const bE = live(bH)
+      const aS = aE.shape
+      const bS = bE.shape
+      const outRank = Math.max(aS.length, bS.length)
+      const out = []
+      for (let i = 0; i < outRank; i++) {
+        const da = aS[aS.length - 1 - i] ?? 1
+        const db = bS[bS.length - 1 - i] ?? 1
+        out.unshift(Math.max(da, db))
+      }
+      return make(out, aE.dtypeCode)
+    })
+  }
+
+  mock.method(driver, 'transpose', (h, axes) => {
+    const e = live(h)
+    const s = e.shape
+    const outShape = axes ? Array.from(axes).map(i => s[i]) : [...s].reverse()
+    calls.push({ op: 'transpose', inShape: [...s], axes: axes ? Array.from(axes) : null, outShape })
+    return make(outShape, e.dtypeCode)
+  })
+
+  mock.method(driver, 'rfft', (aH, n, axis, normCode) => {
+    const s = [...live(aH).shape]
+    s[axis] = Math.floor(n / 2) + 1
+    calls.push({ op: 'rfft', n, axis, normCode, outShape: [...s] })
+    return {
+      real: make(s, DTYPE_TO_CODE.float32),
+      imag: make(s, DTYPE_TO_CODE.float32)
+    }
+  })
+
+  mock.method(driver, 'rfftMagnitude', (aH, n, axis, normCode, power) => {
+    const s = [...live(aH).shape]
+    s[axis] = Math.floor(n / 2) + 1
+    calls.push({ op: 'rfftMagnitude', n, axis, normCode, power, outShape: [...s] })
+    return make(s, DTYPE_TO_CODE.float32)
+  })
+
+  mock.method(driver, 'irfft', (rH, iH, n, axis, normCode) => {
+    const rS = [...live(rH).shape]
+    live(iH)
+    rS[axis] = n
+    calls.push({ op: 'irfft', n, axis, normCode, outShape: [...rS] })
+    return make(rS, DTYPE_TO_CODE.float32)
+  })
+
+  mock.method(driver, 'asStrided', (aH, shapeInt32, stridesArr, offset) => {
+    const e = live(aH)
+    const outShape = Array.from(shapeInt32)
+    const strides = Array.from(stridesArr, Number)
+    calls.push({ op: 'asStrided', inShape: [...e.shape], outShape, strides, offset })
+    return make(outShape, e.dtypeCode)
+  })
+
+  mock.method(driver, 'stftPad', (aH, axis, padLeft, padRight, mode) => {
+    const e = live(aH)
+    const s = [...e.shape]
+    s[axis] += padLeft + padRight
+    calls.push({ op: 'stftPad', axis, padLeft, padRight, mode, outShape: [...s] })
+    return make(s, e.dtypeCode)
+  })
+
+  mock.method(driver, 'conv1d', (inH, wtH, stride, padding, dilation, groups) => {
+    const inE = live(inH)
+    const wtE = live(wtH)
+    const [N, L, cIn] = inE.shape
+    const [cOut, K] = wtE.shape
+    const effK = 1 + dilation * (K - 1)
+    const outL = Math.floor((L + 2 * padding - effK) / stride) + 1
+    const outShape = [N, outL, cOut]
+    calls.push({
+      op: 'conv1d',
+      inShape: [...inE.shape],
+      wtShape: [...wtE.shape],
+      cIn,
+      stride,
+      padding,
+      dilation,
+      groups,
+      outShape
+    })
+    return make(outShape, inE.dtypeCode)
+  })
+
+  mock.method(driver, 'conv2d', (inH, wtH, sH, sW, pH, pW, dH, dW, groups) => {
+    const inE = live(inH)
+    const wtE = live(wtH)
+    const [N, H, W] = inE.shape
+    const [cOut, kH, kW] = wtE.shape
+    const effKh = 1 + dH * (kH - 1)
+    const effKw = 1 + dW * (kW - 1)
+    const outH = Math.floor((H + 2 * pH - effKh) / sH) + 1
+    const outW = Math.floor((W + 2 * pW - effKw) / sW) + 1
+    const outShape = [N, outH, outW, cOut]
+    calls.push({
+      op: 'conv2d',
+      inShape: [...inE.shape],
+      wtShape: [...wtE.shape],
+      stride: [sH, sW],
+      padding: [pH, pW],
+      dilation: [dH, dW],
+      groups,
+      outShape
+    })
+    return make(outShape, inE.dtypeCode)
+  })
+
+  return { handles, calls, countAlive }
+}
+
+describe('Phase 1 Lane C: FFT, STFT & Convolution unit tests (mocked driver)', () => {
+  afterEach(() => {
+    mock.restoreAll()
+  })
+
+  it('executes rfft, rfftMagnitude, and irfft (both pair-arg and { real, imag } forms) with float32 outputs', () => {
+    const { calls, countAlive } = installFftConvMock()
+
+    using x = zeros([4, 256])
+    const baseAlive = countAlive()
+
+    // 1. Default rfft -> { real, imag } float32 [4, 129]
+    const spec = rfft(x)
+    assert.deepEqual(spec.real.shape, [4, 129])
+    assert.deepEqual(spec.imag.shape, [4, 129])
+    assert.equal(spec.real.dtype, 'float32')
+    assert.equal(spec.imag.dtype, 'float32')
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'rfft',
+      n: 256,
+      axis: 1,
+      normCode: 0,
+      outShape: [4, 129]
+    })
+
+    // 2. irfft({ real, imag }) ergonomic round-trip -> [4, 256]
+    using rec1 = irfft(spec)
+    assert.deepEqual(rec1.shape, [4, 256])
+    assert.equal(rec1.dtype, 'float32')
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'irfft',
+      n: 256,
+      axis: 1,
+      normCode: 0,
+      outShape: [4, 256]
+    })
+
+    // 3. irfft(real, imag, { n, axis, norm }) explicit 2-tensor form with odd n
+    using rec2 = irfft(spec.real, spec.imag, { n: 255, axis: -1, norm: 'ortho' })
+    assert.deepEqual(rec2.shape, [4, 255])
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'irfft',
+      n: 255,
+      axis: 1,
+      normCode: 1,
+      outShape: [4, 255]
+    })
+
+    spec.real.dispose()
+    spec.imag.dispose()
+
+    // 4. rfft along axis 0 with custom n and norm: 'forward'
+    const specAx0 = rfft(x, { n: 8, axis: 0, norm: 'forward' })
+    assert.deepEqual(specAx0.real.shape, [5, 256])
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'rfft',
+      n: 8,
+      axis: 0,
+      normCode: 2,
+      outShape: [5, 256]
+    })
+    specAx0.real.dispose()
+    specAx0.imag.dispose()
+
+    // 5. rfftMagnitude (amplitude and power)
+    using mag = rfftMagnitude(x)
+    assert.deepEqual(mag.shape, [4, 129])
+    assert.equal(mag.dtype, 'float32')
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'rfftMagnitude',
+      n: 256,
+      axis: 1,
+      normCode: 0,
+      power: false,
+      outShape: [4, 129]
+    })
+
+    using pwr = rfftMagnitude(x, { n: 512, axis: -1, norm: 'ortho', power: true })
+    assert.deepEqual(pwr.shape, [4, 257])
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'rfftMagnitude',
+      n: 512,
+      axis: 1,
+      normCode: 1,
+      power: true,
+      outShape: [4, 257]
+    })
+
+    rec1.dispose()
+    rec2.dispose()
+    mag.dispose()
+    pwr.dispose()
+    assert.equal(countAlive(), baseAlive)
+  })
+
+  it('builds pure-GPU hannWindow and stftMagnitude inside tidy() with zero leaked intermediates', () => {
+    const { calls, countAlive } = installFftConvMock()
+
+    let base = countAlive()
+
+    // 1. hannWindow(400) periodic & symmetric & length=1 & float16
+    const w400 = hannWindow(400)
+    assert.deepEqual(w400.shape, [400])
+    assert.equal(w400.dtype, 'float32')
+    assert.equal(countAlive(), base + 1, 'hannWindow leaked intermediate tensors')
+    w400.dispose()
+
+    const wSym = hannWindow(256, { periodic: false, dtype: 'float16' })
+    assert.deepEqual(wSym.shape, [256])
+    assert.equal(wSym.dtype, 'float16')
+    assert.equal(countAlive(), base + 1, 'hannWindow float16 leaked intermediate tensors')
+    wSym.dispose()
+
+    const wOne = hannWindow(1, { periodic: false })
+    assert.deepEqual(wOne.shape, [1])
+    assert.equal(countAlive(), base + 1)
+    wOne.dispose()
+
+    // 2. stftMagnitude 1D Whisper 16 kHz default (nFft=400, hopLength=160, center=false)
+    using pcm = zeros([16000])
+    base = countAlive()
+    const spec1d = stftMagnitude(pcm)
+    // numFrames = floor((16000 - 400) / 160) + 1 = 97 + 1 = 98; freqBins = 201
+    assert.deepEqual(spec1d.shape, [98, 201])
+    assert.equal(spec1d.dtype, 'float32')
+    assert.equal(countAlive(), base + 1, 'stftMagnitude 1D leaked intermediate tensors')
+    spec1d.dispose()
+
+    // 3. stftMagnitude batched 2D [2, 16000] with center: true & power: true
+    using batchPcm = zeros([2, 16000], { dtype: 'float16' })
+    base = countAlive()
+    const spec2d = stftMagnitude(batchPcm, {
+      nFft: 400,
+      hopLength: 160,
+      winLength: 320,
+      center: true,
+      padMode: 'reflect',
+      power: true
+    })
+    // Padded length = 16000 + 400 = 16400; numFrames = floor((16400 - 400) / 160) + 1 = 101
+    assert.deepEqual(spec2d.shape, [2, 101, 201])
+    assert.equal(countAlive(), base + 1, 'stftMagnitude 2D center=true leaked intermediate tensors')
+    const padCalls = calls.filter(c => c.op === 'stftPad')
+    assert.equal(padCalls.length, 2) // signal reflect pad + centered window constant pad
+    assert.equal(padCalls[0].mode, 'reflect')
+    assert.equal(padCalls[1].mode, 'constant')
+    spec2d.dispose()
+
+    // 4. stftMagnitude from raw Float32Array and custom window
+    using customWin = ones([256])
+    base = countAlive()
+    const rawBuf = new Float32Array(1024)
+    const specRaw = stftMagnitude(rawBuf, {
+      nFft: 512,
+      winLength: 256,
+      hopLength: 128,
+      window: customWin,
+      center: false
+    })
+    // numFrames = floor((1024 - 256) / 128) + 1 = 7; freqBins = 257
+    assert.deepEqual(specRaw.shape, [7, 257])
+    assert.equal(countAlive(), base + 1, 'stftMagnitude Float32Array leaked staging tensor')
+    specRaw.dispose()
+  })
+
+  it('executes conv1d (NLC & NCL) and conv2d (NHWC & NCHW, scalar & tuple params) with zero leaked intermediates', () => {
+    const { calls, countAlive } = installFftConvMock()
+
+    // 1. conv1d NLC direct path
+    using x1 = zeros([2, 32, 16])
+    using w1 = zeros([32, 3, 16])
+    let base = countAlive()
+    const y1 = conv1d(x1, w1, { stride: 2, padding: 1, dilation: 1, groups: 1 })
+    assert.deepEqual(y1.shape, [2, 16, 32])
+    assert.equal(countAlive(), base + 1)
+    y1.dispose()
+
+    // 2. conv1d NCL + weightLayout OIK + bias + groups
+    using x1Ncl = zeros([2, 16, 32])
+    using w1Oik = zeros([24, 4, 3]) // groups = 4 -> cIn/groups = 4, K = 3
+    using b1 = zeros([24])
+    base = countAlive()
+    const y1Ncl = conv1d(x1Ncl, w1Oik, {
+      stride: 1,
+      padding: 2,
+      dilation: 2,
+      groups: 4,
+      bias: b1,
+      layout: 'NCL',
+      weightLayout: 'OIK'
+    })
+    // effK = 1 + 2*(3-1) = 5; outL = (32 + 4 - 5)/1 + 1 = 32
+    assert.deepEqual(y1Ncl.shape, [2, 24, 32])
+    assert.equal(countAlive(), base + 1, 'conv1d NCL + OIK + bias leaked intermediates')
+    y1Ncl.dispose()
+
+    // 3. conv2d NHWC with scalar stride/padding/dilation
+    using x2 = zeros([2, 28, 28, 8])
+    using w2 = zeros([16, 3, 3, 8])
+    base = countAlive()
+    const y2 = conv2d(x2, w2, { stride: 2, padding: 1, dilation: 1 })
+    assert.deepEqual(y2.shape, [2, 14, 14, 16])
+    const lastConv2d = calls[calls.length - 1]
+    assert.deepEqual(lastConv2d.stride, [2, 2])
+    assert.deepEqual(lastConv2d.padding, [1, 1])
+    assert.deepEqual(lastConv2d.dilation, [1, 1])
+    assert.equal(countAlive(), base + 1)
+    y2.dispose()
+
+    // 4. conv2d NCHW + weightLayout OIHW + tuple params + groups + bias
+    using x2Nchw = zeros([2, 6, 15, 20], { dtype: 'float16' })
+    using w2Oihw = zeros([9, 2, 3, 5], { dtype: 'float16' }) // groups = 3 -> cIn/groups = 2, Kh=3, Kw=5
+    using b2 = zeros([9], { dtype: 'float16' })
+    base = countAlive()
+    const y2Nchw = conv2d(x2Nchw, w2Oihw, {
+      stride: [2, 3],
+      padding: [1, 2],
+      dilation: [2, 1],
+      groups: 3,
+      bias: b2,
+      layout: 'NCHW',
+      weightLayout: 'OIHW'
+    })
+    // effKh = 1 + 2*(3-1) = 5 -> outH = floor((15 + 2 - 5)/2) + 1 = 7
+    // effKw = 1 + 1*(5-1) = 5 -> outW = floor((20 + 4 - 5)/3) + 1 = 7
+    assert.deepEqual(y2Nchw.shape, [2, 9, 7, 7])
+    assert.equal(y2Nchw.dtype, 'float16')
+    assert.equal(countAlive(), base + 1, 'conv2d NCHW + OIHW + bias leaked intermediates')
+    y2Nchw.dispose()
+  })
+
+  it('integrates cleanly with tidy() and asyncTidy() scopes', async () => {
+    const { countAlive } = installFftConvMock()
+
+    using signal = zeros([512])
+    const base = countAlive()
+
+    // Returning only real from tidy() must automatically dispose imag!
+    const escapedReal = tidy(() => {
+      const { real } = rfft(signal)
+      return real
+    })
+    assert.deepEqual(escapedReal.shape, [257])
+    assert.equal(countAlive(), base + 1, 'tidy() failed to dispose unreturned rfft imag handle')
+    escapedReal.dispose()
+
+    // asyncTidy() round-trip with rfft -> irfft and conv1d
+    const asyncOut = await asyncTidy(async () => {
+      const pair = rfft(signal)
+      await Promise.resolve()
+      const reconstructed = irfft(pair)
+      return reconstructed
+    })
+    assert.deepEqual(asyncOut.shape, [512])
+    assert.equal(countAlive(), base + 1, 'asyncTidy() leaked intermediate FFT tensors')
+    asyncOut.dispose()
+  })
+
+  it('validates all arguments and throws descriptive MLXError codes across FFT, STFT, and Conv ops', () => {
+    installFftConvMock()
+
+    using s0 = zeros([])
+    using v16 = zeros([16])
+    using v17 = zeros([17])
+    using len1 = zeros([1])
+    using intTensor = zeros([1, 8, 4], { dtype: 'int32' })
+    const disposed = zeros([16])
+    disposed.dispose()
+
+    // FFT validation
+    assert.throws(() => rfft('bad'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+    assert.throws(() => rfft(disposed), err => err instanceof MLXError && err.code === ERR_CODES.DISPOSED)
+    assert.throws(() => rfft(s0), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => rfft(v16, { axis: 2 }), err => err instanceof MLXError && err.code === ERR_CODES.OUT_OF_BOUNDS)
+    assert.throws(() => rfft(v16, { n: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => rfft(v16, { norm: 'invalid' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => rfft(v16, 16), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => rfftMagnitude(v16, { power: 'yes' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+
+    // irfft validation
+    assert.throws(() => irfft(v16, v17), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => irfft({ real: v16, imag: v17 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => irfft(len1, len1), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => irfft({}), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+
+    // hannWindow validation
+    assert.throws(() => hannWindow(0), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => hannWindow(-4), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => hannWindow(3.5), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => hannWindow(8, { dtype: 'float64' }), err => err instanceof MLXError && err.code === ERR_CODES.FLOAT64_UNSUPPORTED)
+    assert.throws(() => hannWindow(8, { periodic: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+
+    // stftMagnitude validation
+    assert.throws(() => stftMagnitude(null), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+    assert.throws(() => stftMagnitude(v16, { nFft: 400, center: false }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => stftMagnitude(v16, { nFft: 16, winLength: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => stftMagnitude(v16, { nFft: 16, hopLength: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => stftMagnitude(v16, { nFft: 16, window: v17 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => stftMagnitude(v16, { nFft: 16, center: 'badmode' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+
+    // conv1d & conv2d validation
+    using x1 = zeros([1, 8, 4])
+    using w1 = zeros([6, 3, 4])
+    using w1BadIn = zeros([6, 3, 5])
+    using w1TooWide = zeros([6, 12, 4])
+    using badBias = zeros([5])
+
+    assert.throws(() => conv1d(intTensor, w1), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => conv1d(v16, w1), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => conv1d(x1, w1BadIn), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => conv1d(x1, w1, { groups: 3 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => conv1d(x1, w1TooWide), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => conv1d(x1, w1, { bias: badBias }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => conv1d(x1, w1, { stride: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => conv1d(x1, w1, { padding: -1 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => conv1d(x1, w1, { layout: 'NHWC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+
+    using x2 = zeros([1, 8, 8, 4])
+    using w2 = zeros([6, 3, 3, 4])
+    assert.throws(() => conv2d(x1, w2), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => conv2d(x2, w2, { stride: [1, 2, 3] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => conv2d(x2, w2, { padding: [1, -1] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => conv2d(x2, w2, { dilation: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => conv2d(x2, w2, { groups: 4 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH) // cOut=6 not div by 4
+    assert.throws(() => conv2d(x2, w2, { layout: 'NLC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+  })
+})
