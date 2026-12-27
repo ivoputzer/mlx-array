@@ -76,13 +76,21 @@ describe('native addon build & standalone linkage', () => {
       assert.ok(packedPaths.includes('mlx.node'))
       assert.ok(packedPaths.includes('default.metallib'))
 
+      const allowedExact = new Set([
+        'LICENSE',
+        'package.json',
+        'readme.md',
+        'index.js',
+        'index.d.ts',
+        'driver.js',
+        'driver.d.ts',
+        'mlx.node',
+        'default.metallib'
+      ])
+
       for (const p of packedPaths) {
-        assert.ok(!p.startsWith('.build/'), `Unexpected .build artifact in tarball: ${p}`)
-        assert.ok(!p.startsWith('test/'), `Unexpected test file in tarball: ${p}`)
-        assert.ok(!p.startsWith('native/'), `Unexpected C source in tarball: ${p}`)
-        assert.ok(!p.startsWith('scripts/'), `Unexpected build script in tarball: ${p}`)
-        assert.notEqual(p, 'AGENTS.md')
-        assert.notEqual(p, 'BACKLOG.md')
+        const isWhitelisted = allowedExact.has(p) || (p.startsWith('lib/') && p.endsWith('.js'))
+        assert.ok(isWhitelisted, `Unexpected file included in npm pack tarball: ${p}`)
       }
     } finally {
       await rm(tmpCache, { recursive: true, force: true })

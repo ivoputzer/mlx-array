@@ -1,12 +1,236 @@
 # `mlx-array`
 
-Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math for **Node.js**, powered by Apple's **MLX** Metal GPU engine via N-API v8.
+Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math for **Node.js**, bridging V8 JavaScript and Apple's **MLX** Metal GPU engine via an ultra-thin C Node-API (`N-API v8`) addon.
 
-## Requirements
+- **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 22.16.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
+- **Focused AI & media surface**: implements the sharp, high-leverage tensor primitives needed for **Semantic Embeddings & RAG**, **Vision/Audio Media Preparation**, and **Safetensors / NPY Disk I/O**—without a 2,000-method Python clone.
+- **Deterministic Unified Memory lifecycle**: first-class Node 22+ `using` (`[Symbol.dispose]`), `tidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
+- **Never crashes the Node process**: lazy Metal device initialization (`import 'mlx-array'` succeeds even on headless/sandboxed CI without a GPU) and thread-local `mlx-c` exception trapping turning every invalid shape, dtype, or path into a typed `MLXError` (`err.code = 'MLX_ERR_*'`).
 
-- macOS 14.0+ on Apple Silicon (`arm64`)
-- Node.js `>= 22.16.0`
+---
+
+## Requirements & Installation
+
+- **OS / Architecture**: macOS 14.0+ on Apple Silicon (`darwin-arm64`)
+- **Node.js**: `>= 22.16.0`
+
+```bash
+npm install mlx-array
+```
+
+---
+
+## Quickstart (`using` + `tidy`)
+
+```js
+import { array, matmul, transpose, softmax, tidy } from 'mlx-array'
+
+// 1. Explicit Resource Management (Node 22+ `using`)
+// Automatically releases Unified Memory when `a`, `b`, and `c` leave scope.
+using a = array([1, 2, 3, 4], [2, 2])
+using b = array([5, 6, 7, 8], [2, 2])
+using c = matmul(a, b)
+
+console.log(c.shape)         // [ 2, 2 ]
+console.log(c.toTypedArray()) // Float32Array(4) [ 19, 22, 43, 50 ]
+
+// 2. Automatic Intermediate Cleanup (`tidy`)
+// Disposes `transpose(b)` and `scores` automatically, keeping ONLY `probs` alive!
+using probs = tidy(() => {
+  const scores = matmul(a, transpose(b))
+  return softmax(scores, { axis: -1 })
+})
+
+console.log(probs.toArray())
+```
+
+---
+
+## Plain-English Mental Model of Tensors
+
+At the hardware level in Apple Silicon Unified Memory, **every `MLXArray` is just a flat 1D buffer of numbers** (like a `Float32Array`), paired with three tiny pieces of metadata:
+
+1. **`dtype` (Element Data Type)**: How many bytes each element occupies (`'float32'` = 4 B, `'float16'` / `'bfloat16'` = 2 B, `'int32'` = 4 B, `'int64'` = 8 B, `'uint8'` = 1 B, `'bool'` = 1 B).
+2. **`shape` (Dimensions)**: How that flat buffer is indexed as nested boxes:
+   - `[]` (0D Scalar): a single value, e.g. similarity score `0.94` (`size = 1`).
+   - `[768]` (1D Vector): one 768-float embedding (`size = 768`).
+   - `[50, 768]` (2D Matrix — Rows × Columns): a batch of 50 embeddings, each 768 floats wide (`size = 38,400`).
+   - `[224, 224, 3]` (3D Tensor): one RGB image — 224 height × 224 width × 3 color channels.
+   - `[1, 3, 224, 224]` (4D Tensor): a batch of 1 RGB image in `NCHW` encoder layout.
+3. **`strides` & Zero-Copy Views**:
+   - Calling `transpose(matrix)` or `slice(matrix, ...)` **does not copy memory**—MLX creates an `O(1)` metadata view over the same Unified Memory buffer with updated `strides`.
+   - Whenever you read bytes back into V8 (`arr.toTypedArray()`, `arr.toFloat32Array()`, `arr.toArray()`, or `saveSafetensors`), `mlx-array` automatically materializes dense row-major order first so transposed and sliced views always read back accurately.
+4. **Lazy Evaluation & Kernel Fusion**:
+   - Calling `add(a, b)` or `softmax(scores)` records a lightweight computation graph node without dispatching to the GPU yet.
+   - Execution happens only when you observe results: `evalSync(x)`, `await evalAsync(x)` (off the V8 event loop!), `.toTypedArray()`, `.toFloat32Array()`, `.toArray()`, `.item()`, or `saveSafetensors` / `saveNpy`. MLX fuses chained operations into minimal Metal command dispatches.
+5. **Broadcasting & `axis` Reductions**:
+   - **Broadcasting** aligns shapes from **right to left**; dimensions are compatible when equal or when one of them is `1` (e.g. dividing `[50, 768]` embeddings by `[50, 1]` norms stretches across all 768 columns virtually with zero RAM copy).
+   - **`axis`** chooses which dimension a reduction collapses: on `[50, 768]`, `sum(x, { axis: 0 })` collapses the 50 rows vertically into `[768]`, whereas `sum(x, { axis: -1, keepDims: true })` collapses the 768 columns horizontally per row into `[50, 1]`.
+
+---
+
+## Apple Silicon Benchmarks (V8 CPU vs. MLX Metal GPU)
+
+Measured via `npm run bench` on an **Apple M4 Pro** (`applegpu_g16s`, 24 GB Unified Memory):
+
+| Workload | Implementation | Median Latency | Throughput | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | Pure V8 `Float32Array` loop | `45.10 ms` | `6.8 GB/s` | `1.0×` |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float32`) | **`3.40 ms`** | **`90.3 GB/s`** | **`13.3×`** |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float16`) | **`2.83 ms`** | `54.3 GB/s` | **`15.9×`** |
+| **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float32`) | `3.73 ms` | **`4.60 TFLOPS`** | — |
+| **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float16`) | **`3.34 ms`** | **`5.15 TFLOPS`** | — |
+| **Memory Stability** (`10,000` consecutive `tidy()` RAG batches) | `mlx-array` Metal | `327.9 µs/batch` | **`0 B` active delta** | — |
+
+---
+
+## Real-World Recipes
+
+### 1. In-Memory Semantic Search / RAG (`l2Normalize` + `cosineSimilarity` + `topK`)
+
+```js
+import { array, l2Normalize, cosineSimilarity, topK, tidy } from 'mlx-array'
+
+// Pre-normalize your document corpus once (e.g. 100,000 embeddings of width 768)
+// Cast to float16 to cut Unified Memory footprint and bandwidth in half!
+using rawCorpus = array(corpusFloat32Buffer, [100_000, 768])
+using corpus = tidy(() => l2Normalize(rawCorpus).astype('float16'))
+
+function search (queryFloat32, k = 5) {
+  return tidy(() => {
+    const q = l2Normalize(array(queryFloat32, [768])).astype('float16')
+    const scores = cosineSimilarity(q, corpus, { normalized: true })
+    const { values, indices } = topK(scores, k) // Guaranteed strictly descending!
+    return {
+      ids: indices.toTypedArray(),      // Int32Array(5)
+      scores: values.toFloat32Array()   // Float32Array(5) — GPU-cast from float16
+    }
+  })
+}
+```
+
+> **Zero-Copy Tip for Large Corpora**: Use `createAlignedFloat32Array(100_000 * 768)` and `fromBufferZeroCopy(buf, [100_000, 768])` to allocate 16 KB page-aligned memory that binds directly to an `MTLBuffer` without copying (`tensor.isZeroCopy === true`).
+
+### 2. Mean-Pooled Embeddings with Padding Mask (`meanPool` + `l2Normalize`)
+
+```js
+import { array, meanPool, l2Normalize, tidy } from 'mlx-array'
+
+// hiddenStates: [Batch=2, SeqLen=5, HiddenDim=4]
+// attentionMask: 1 = real token, 0 = right-padded token (ignored even if pad slots hold garbage/NaN)
+using embeddings = tidy(() => {
+  const hidden = array(hiddenFloat32, [2, 5, 4])
+  const mask = array([
+    [1, 1, 1, 1, 0],
+    [1, 1, 0, 0, 0]
+  ])
+  return l2Normalize(meanPool(hidden, mask))
+})
+
+console.log(embeddings.shape) // [ 2, 4 ]
+```
+
+### 3. VLM Image Preprocessing on Metal GPU (`prepareImageTensor`)
+
+```js
+import { prepareImageTensor } from 'mlx-array'
+
+// Raw RGBA pixel buffer (Uint8Array of length 224 * 224 * 4) from Canvas / Sharp / WebCodecs.
+// Strips alpha (RGBA -> RGB), scales / 255, applies (x - mean) / std, and transposes to [1, 3, H, W] on GPU:
+using pixelValues = prepareImageTensor(rgbaUint8Buffer, {
+  width: 224,
+  height: 224,
+  channels: 3,
+  mean: [0.48145466, 0.4578275, 0.40821073], // CLIP normalization
+  std: [0.26862954, 0.26130258, 0.27577711],
+  layout: 'NCHW',
+  dtype: 'float16'
+})
+
+console.log(pixelValues.shape) // [ 1, 3, 224, 224 ]
+```
+
+### 4. Inspecting & Slicing `.safetensors` KV Caches / LoRA Adapters
+
+```js
+import { loadSafetensors, saveSafetensors, slice } from 'mlx-array'
+
+// `using` automatically disposes EVERY tensor loaded in the bundle when the block exits!
+{
+  using bundle = await loadSafetensors('~/models/kv-cache.safetensors')
+  console.log(bundle.metadata) // { model: 'Qwen3.5', ... }
+
+  const keys = bundle.tensors['layers.0.keys'] // e.g. shape [1, 8, 512, 128], dtype 'float16'
+  using trimmedKeys = slice(keys, [0, 0, 0, 0], [1, 8, 256, 128])
+
+  await saveSafetensors(
+    './trimmed-kv.safetensors',
+    { 'layers.0.keys': trimmedKeys },
+    { ...bundle.metadata, seqLen: '256' }
+  )
+}
+```
+
+---
+
+## API Overview
+
+| Category | Exports |
+| :--- | :--- |
+| **Core & Types** | `MLXResource`, `MLXArray`, `SafetensorsBundle`, `MLXError`, `ERR_CODES`, `DType`, `version` |
+| **Lifecycle & Memory** | `tidy`, `keep`, `disposeAll`, `isMLXArray`, `isMetalAvailable`, `deviceInfo`, `memorySnapshot`, `clearCache`, `resetPeakMemory`, `setCacheLimit`, `setMemoryLimit`, `formatBytes`, `formatMemory` |
+| **Creation & Zero-Copy** | `array`, `scalar`, `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`, `createAlignedBuffer`, `createAlignedFloat32Array`, `fromBufferZeroCopy` |
+| **Evaluation & Casting** | `evalSync`, `evalAsync` (supports `{ signal }`), `astype` |
+| **Shape & Indexing** | `reshape`, `flatten`, `squeeze`, `expandDims`, `transpose` (plus `.T`), `broadcastTo`, `contiguous`, `slice`, `take`, `concat`, `stack`, `split` |
+| **Elementwise & Masking** | `add`, `sub`, `mul`, `div`, `pow`, `minimum`, `maximum`, `equal`, `notEqual`, `less`, `lessEqual`, `greater`, `greaterEqual`, `neg`, `abs`, `sqrt`, `rsqrt`, `square`, `exp`, `log`, `sin`, `cos`, `where`, `clip` |
+| **Reductions** | `sum`, `mean`, `min`, `max`, `variance` (aliased as `var`), `std`, `norm`, `argmax`, `argmin` |
+| **Linear Algebra & AI** | `matmul`, `dot`, `softmax`, `logSoftmax`, `topK`, `l2Normalize`, `cosineSimilarity`, `meanPool`, `clsPool`, `prepareImageTensor` |
+| **Disk I/O** | `loadSafetensors`, `saveSafetensors`, `loadNpy`, `saveNpy` |
+
+### Supported `DType`s
+
+| `DType` | Item Size | V8 `toTypedArray()` Return | Universal Float Readback |
+| :--- | :---: | :--- | :--- |
+| `'bool'` | 1 B | `Uint8Array` (`0` / `1`) | `.toFloat32Array()` / `.toArray()` (`boolean[]`) |
+| `'uint8'` / `'int8'` | 1 B | `Uint8Array` / `Int8Array` | `.toFloat32Array()` |
+| `'uint16'` / `'int16'` | 2 B | `Uint16Array` / `Int16Array` | `.toFloat32Array()` |
+| `'uint32'` / `'int32'` | 4 B | `Uint32Array` / `Int32Array` | `.toFloat32Array()` |
+| `'int64'` | 8 B | `BigInt64Array` | `.toFloat32Array()` |
+| `'float16'` / `'bfloat16'` | 2 B | `Uint16Array` (raw 16-bit bits) | **`.toFloat32Array()`** (GPU cast) |
+| `'float32'` *(default)* | 4 B | `Float32Array` | `.toFloat32Array()` |
+
+> **Note on `float64`**: Apple Silicon Metal GPUs do not support 64-bit floats. Passing a `Float64Array` throws `MLXError` (`MLX_ERR_FLOAT64_UNSUPPORTED`) unless you explicitly request downcasting via `array(f64, shape, { dtype: 'float32' })`.
+
+### Standardized Error Codes (`MLXError.prototype.code`)
+
+- `MLX_ERR_NO_METAL_DEVICE` — No Apple Silicon Metal GPU device accessible in the current environment.
+- `MLX_ERR_DISPOSED` — Attempted to read or operate on an `MLXArray` after `.dispose()` / `using` exit.
+- `MLX_ERR_INVALID_RESOURCE` — Non-`MLXArray` value passed where a tensor handle is required.
+- `MLX_ERR_INVALID_ARG` — Invalid scalar, axis option, or configuration parameter.
+- `MLX_ERR_INVALID_DTYPE` / `MLX_ERR_FLOAT64_UNSUPPORTED` — Unknown dtype or uncast `Float64Array`.
+- `MLX_ERR_SHAPE_MISMATCH` — Element count mismatch, ragged nested array, non-broadcastable shapes, or invalid `matmul` inner dimensions.
+- `MLX_ERR_OUT_OF_BOUNDS` — Out-of-range `axis`, `slice` bounds, or `topK` `k`.
+- `MLX_ERR_EVAL_FAILED` — Native Metal / `mlx-c` execution failure during `evalSync` or `evalAsync`.
+- `MLX_ERR_IO` — Missing file, corrupt `.safetensors` / `.npy` header, or unwritable destination path.
+
+---
+
+## Contributing & Building from Source
+
+- **JS-only ("Go Lite")**: Download the latest prebuilt `mlx.node` + `default.metallib` from the `edge` release without compiling C++/Metal:
+  ```bash
+  npm install
+  npm run setup:lite
+  npm test
+  ```
+- **Full Native Build ("Go Full")**: Requires CMake `>= 3.25` and Xcode Command Line Tools + Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`):
+  ```bash
+  npm install
+  npm run build
+  npm run lint
+  npm test
+  ```
 
 ## License
 
-0BSD
+[0BSD](./LICENSE)

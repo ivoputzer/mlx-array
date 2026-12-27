@@ -44,6 +44,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run lint
+      - run: npx --yes --package=typescript tsc --noEmit -p test/types/tsconfig.json
       - run: npm test
       - run: npm pack --dry-run
 
