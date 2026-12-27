@@ -33,6 +33,7 @@ static pthread_once_t g_metal_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_eval_mutex = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_cache_limit = 0;
 static mlx_stream g_gpu_stream = { NULL };
+static mlx_stream g_cpu_stream = { NULL };
 
 static napi_value init(napi_env env, napi_value exports);
 
@@ -92,6 +93,10 @@ static void InitMetalRuntimeOnce(void) {
   g_gpu_stream = mlx_stream_new_thread_unsafe(gpu_dev);
   mlx_set_default_stream(g_gpu_stream);
   mlx_device_free(gpu_dev);
+
+  mlx_device cpu_dev = mlx_device_new_type(MLX_CPU, 0);
+  g_cpu_stream = mlx_stream_new_thread_unsafe(cpu_dev);
+  mlx_device_free(cpu_dev);
 }
 
 static bool EnsureMetalReady(napi_env env) {
@@ -2238,6 +2243,543 @@ static napi_value Export_FromBufferZeroCopy(napi_env env, napi_callback_info inf
 }
 
 // ============================================================================
+// 10. MILESTONE 7 EXPORTS: NATIVE DISK I/O (.SAFETENSORS & .NPY)
+// ============================================================================
+
+static char *ExtractUTF8String(napi_env env, napi_value val) {
+  napi_valuetype type;
+  if (napi_typeof(env, val, &type) != napi_ok || type != napi_string) {
+    return NULL;
+  }
+  size_t len = 0;
+  if (napi_get_value_string_utf8(env, val, NULL, 0, &len) != napi_ok) {
+    return NULL;
+  }
+  char *buf = (char *)malloc(len + 1);
+  if (buf == NULL) return NULL;
+  napi_get_value_string_utf8(env, val, buf, len + 1, &len);
+  return buf;
+}
+
+typedef struct {
+  napi_async_work work;
+  napi_ref cb_ref;
+  char *path;
+  mlx_array arr;
+  bool is_save;
+  bool ok;
+  char err[1024];
+} NpyIOWork;
+
+static void Execute_NpyIO(napi_env env, void *data) {
+  (void)env;
+  NpyIOWork *w = (NpyIOWork *)data;
+  w->err[0] = '\0';
+
+  if (w->is_save) {
+    int es = EvalSingleSafe(w->arr, w->err, sizeof(w->err));
+    if (es != 0) {
+      w->ok = false;
+      return;
+    }
+    ResetMLXError();
+    int ss = mlx_save(w->path, w->arr);
+    if (ss != 0 || tls_has_error) {
+      snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to save .npy file");
+      ResetMLXError();
+      w->ok = false;
+      return;
+    }
+    w->ok = true;
+  } else {
+    ResetMLXError();
+    int ls = mlx_load(&w->arr, w->path, g_cpu_stream);
+    if (ls != 0 || tls_has_error || w->arr.ctx == NULL) {
+      snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to load .npy file");
+      ResetMLXError();
+      if (w->arr.ctx != NULL) {
+        mlx_array_free(w->arr);
+        w->arr.ctx = NULL;
+      }
+      w->ok = false;
+      return;
+    }
+    // Materialize off-thread so file descriptor closes immediately and corrupt bodies surface here
+    int es = EvalSingleSafe(w->arr, w->err, sizeof(w->err));
+    if (es != 0) {
+      mlx_array_free(w->arr);
+      w->arr.ctx = NULL;
+      w->ok = false;
+      return;
+    }
+    w->ok = true;
+  }
+}
+
+static void Complete_NpyIO(napi_env env, napi_status status, void *data) {
+  NpyIOWork *w = (NpyIOWork *)data;
+  free(w->path);
+
+  napi_value cb, global, argv[2];
+  napi_get_global(env, &global);
+  napi_get_reference_value(env, w->cb_ref, &cb);
+  napi_get_null(env, &argv[0]);
+  napi_get_null(env, &argv[1]);
+
+  if (status == napi_ok && w->ok) {
+    if (w->is_save) {
+      if (w->arr.ctx != NULL) mlx_array_free(w->arr);
+    } else {
+      napi_value wrapped = WrapMLXArray(env, w->arr);
+      if (wrapped != NULL) {
+        argv[1] = wrapped;
+      } else {
+        napi_value code_val, msg_val;
+        napi_create_string_utf8(env, "MLX_ERR_IO", NAPI_AUTO_LENGTH, &code_val);
+        napi_create_string_utf8(env, "Failed to wrap loaded .npy array", NAPI_AUTO_LENGTH, &msg_val);
+        napi_create_error(env, code_val, msg_val, &argv[0]);
+      }
+    }
+  } else {
+    if (w->arr.ctx != NULL) mlx_array_free(w->arr);
+    napi_value code_val, msg_val;
+    napi_create_string_utf8(env, "MLX_ERR_IO", NAPI_AUTO_LENGTH, &code_val);
+    const char *msg = w->err[0] != '\0' ? w->err : "Disk I/O operation failed";
+    napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &msg_val);
+    napi_create_error(env, code_val, msg_val, &argv[0]);
+  }
+
+  napi_call_function(env, global, cb, w->is_save ? 1 : 2, argv, NULL);
+  napi_delete_reference(env, w->cb_ref);
+  napi_delete_async_work(env, w->work);
+  free(w);
+}
+
+static napi_value Export_SaveNpy(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array arr;
+  if (!ExtractMLXArray(env, args[1], &arr)) return NULL;
+
+  napi_valuetype cb_type;
+  if (napi_typeof(env, args[2], &cb_type) != napi_ok || cb_type != napi_function) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveNpy requires a callback function");
+  }
+
+  char *path = ExtractUTF8String(env, args[0]);
+  if (path == NULL || path[0] == '\0') {
+    free(path);
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveNpy requires a non-empty file path");
+  }
+
+  mlx_array contig = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int cs = mlx_contiguous(&contig, arr, false, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, cs, "MLX_ERR_IO")) {
+    free(path);
+    if (contig.ctx != NULL) mlx_array_free(contig);
+    return NULL;
+  }
+
+  NpyIOWork *w = (NpyIOWork *)calloc(1, sizeof(NpyIOWork));
+  if (w == NULL) {
+    free(path);
+    mlx_array_free(contig);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Out of memory allocating NpyIOWork");
+  }
+
+  w->path = path;
+  w->arr = contig;
+  w->is_save = true;
+  napi_create_reference(env, args[2], 1, &w->cb_ref);
+
+  napi_value res_name;
+  napi_create_string_utf8(env, "mlx-array:saveNpy", NAPI_AUTO_LENGTH, &res_name);
+  if (napi_create_async_work(env, NULL, res_name, Execute_NpyIO, Complete_NpyIO, w, &w->work) != napi_ok ||
+      napi_queue_async_work(env, w->work) != napi_ok) {
+    mlx_array_free(w->arr);
+    free(w->path);
+    napi_delete_reference(env, w->cb_ref);
+    if (w->work != NULL) napi_delete_async_work(env, w->work);
+    free(w);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Failed to schedule saveNpy async work");
+  }
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value Export_LoadNpy(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  napi_valuetype cb_type;
+  if (napi_typeof(env, args[1], &cb_type) != napi_ok || cb_type != napi_function) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadNpy requires a callback function");
+  }
+
+  char *path = ExtractUTF8String(env, args[0]);
+  if (path == NULL || path[0] == '\0') {
+    free(path);
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadNpy requires a non-empty file path");
+  }
+
+  NpyIOWork *w = (NpyIOWork *)calloc(1, sizeof(NpyIOWork));
+  if (w == NULL) {
+    free(path);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Out of memory allocating NpyIOWork");
+  }
+
+  w->path = path;
+  w->arr = mlx_array_new();
+  w->is_save = false;
+  napi_create_reference(env, args[1], 1, &w->cb_ref);
+
+  napi_value res_name;
+  napi_create_string_utf8(env, "mlx-array:loadNpy", NAPI_AUTO_LENGTH, &res_name);
+  if (napi_create_async_work(env, NULL, res_name, Execute_NpyIO, Complete_NpyIO, w, &w->work) != napi_ok ||
+      napi_queue_async_work(env, w->work) != napi_ok) {
+    free(w->path);
+    napi_delete_reference(env, w->cb_ref);
+    if (w->work != NULL) napi_delete_async_work(env, w->work);
+    free(w);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Failed to schedule loadNpy async work");
+  }
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+typedef struct {
+  napi_async_work work;
+  napi_ref cb_ref;
+  char *path;
+  mlx_map_string_to_array tensors_map;
+  mlx_map_string_to_string meta_map;
+  mlx_vector_array eval_vec;
+  bool is_save;
+  bool ok;
+  char err[1024];
+} SafetensorsIOWork;
+
+static void Execute_SafetensorsIO(napi_env env, void *data) {
+  (void)env;
+  SafetensorsIOWork *w = (SafetensorsIOWork *)data;
+  w->err[0] = '\0';
+
+  if (w->is_save) {
+    int es = EvalVectorSafe(w->eval_vec, w->err, sizeof(w->err));
+    if (es != 0) {
+      w->ok = false;
+      return;
+    }
+    ResetMLXError();
+    int ss = mlx_save_safetensors(w->path, w->tensors_map, w->meta_map);
+    if (ss != 0 || tls_has_error) {
+      snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to save .safetensors file");
+      ResetMLXError();
+      w->ok = false;
+      return;
+    }
+    w->ok = true;
+  } else {
+    w->tensors_map = mlx_map_string_to_array_new();
+    w->meta_map = mlx_map_string_to_string_new();
+    ResetMLXError();
+    int ls = mlx_load_safetensors(&w->tensors_map, &w->meta_map, w->path, g_cpu_stream);
+    if (ls != 0 || tls_has_error) {
+      snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to load .safetensors file");
+      ResetMLXError();
+      w->ok = false;
+      return;
+    }
+
+    // Materialize every loaded tensor off-thread so ParallelFileReader closes its fd immediately!
+    mlx_vector_array vec = mlx_vector_array_new();
+    mlx_map_string_to_array_iterator it = mlx_map_string_to_array_iterator_new(w->tensors_map);
+    while (true) {
+      const char *key = NULL;
+      mlx_array val = mlx_array_new();
+      int step = mlx_map_string_to_array_iterator_next(&key, &val, it);
+      if (step == 2) break;
+      if (step != 0) {
+        if (val.ctx != NULL) mlx_array_free(val);
+        mlx_map_string_to_array_iterator_free(it);
+        mlx_vector_array_free(vec);
+        snprintf(w->err, sizeof(w->err), "Failed iterating loaded safetensors map");
+        ResetMLXError();
+        w->ok = false;
+        return;
+      }
+      mlx_vector_array_append_value(vec, val);
+      mlx_array_free(val);
+    }
+    mlx_map_string_to_array_iterator_free(it);
+
+    if (mlx_vector_array_size(vec) > 0) {
+      int es = EvalVectorSafe(vec, w->err, sizeof(w->err));
+      mlx_vector_array_free(vec);
+      if (es != 0) {
+        w->ok = false;
+        return;
+      }
+    } else {
+      mlx_vector_array_free(vec);
+    }
+    w->ok = true;
+  }
+}
+
+static void Complete_SafetensorsIO(napi_env env, napi_status status, void *data) {
+  SafetensorsIOWork *w = (SafetensorsIOWork *)data;
+  free(w->path);
+  if (w->eval_vec.ctx != NULL) mlx_vector_array_free(w->eval_vec);
+
+  napi_value cb, global, argv[2];
+  napi_get_global(env, &global);
+  napi_get_reference_value(env, w->cb_ref, &cb);
+  napi_get_null(env, &argv[0]);
+  napi_get_null(env, &argv[1]);
+
+  if (status == napi_ok && w->ok) {
+    if (!w->is_save) {
+      napi_value tensors_obj, meta_obj, bundle_obj;
+      napi_create_object(env, &tensors_obj);
+      napi_create_object(env, &meta_obj);
+
+      mlx_map_string_to_array_iterator t_it = mlx_map_string_to_array_iterator_new(w->tensors_map);
+      while (true) {
+        const char *key = NULL;
+        mlx_array val = mlx_array_new();
+        int step = mlx_map_string_to_array_iterator_next(&key, &val, t_it);
+        if (step != 0) {
+          if (val.ctx != NULL) mlx_array_free(val);
+          break;
+        }
+        napi_value wrapped = WrapMLXArray(env, val);
+        if (wrapped != NULL) {
+          napi_set_named_property(env, tensors_obj, key, wrapped);
+        }
+      }
+      mlx_map_string_to_array_iterator_free(t_it);
+
+      mlx_map_string_to_string_iterator m_it = mlx_map_string_to_string_iterator_new(w->meta_map);
+      while (true) {
+        const char *key = NULL;
+        const char *val = NULL;
+        int step = mlx_map_string_to_string_iterator_next(&key, &val, m_it);
+        if (step != 0) break;
+        SetObjectString(env, meta_obj, key, val);
+      }
+      mlx_map_string_to_string_iterator_free(m_it);
+
+      napi_create_object(env, &bundle_obj);
+      napi_set_named_property(env, bundle_obj, "tensors", tensors_obj);
+      napi_set_named_property(env, bundle_obj, "metadata", meta_obj);
+      argv[1] = bundle_obj;
+    }
+  } else {
+    napi_value code_val, msg_val;
+    napi_create_string_utf8(env, "MLX_ERR_IO", NAPI_AUTO_LENGTH, &code_val);
+    const char *msg = w->err[0] != '\0' ? w->err : "Safetensors I/O operation failed";
+    napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &msg_val);
+    napi_create_error(env, code_val, msg_val, &argv[0]);
+  }
+
+  if (w->tensors_map.ctx != NULL) mlx_map_string_to_array_free(w->tensors_map);
+  if (w->meta_map.ctx != NULL) mlx_map_string_to_string_free(w->meta_map);
+
+  napi_call_function(env, global, cb, w->is_save ? 1 : 2, argv, NULL);
+  napi_delete_reference(env, w->cb_ref);
+  napi_delete_async_work(env, w->work);
+  free(w);
+}
+
+static napi_value Export_SaveSafetensors(napi_env env, napi_callback_info info) {
+  napi_value args[6];
+  if (!GetArgs(env, info, 6, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  napi_valuetype cb_type;
+  if (napi_typeof(env, args[5], &cb_type) != napi_ok || cb_type != napi_function) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveSafetensors requires a callback function");
+  }
+
+  bool is_keys_arr = false, is_handles_arr = false, is_mkeys_arr = false, is_mvals_arr = false;
+  napi_is_array(env, args[1], &is_keys_arr);
+  napi_is_array(env, args[2], &is_handles_arr);
+  napi_is_array(env, args[3], &is_mkeys_arr);
+  napi_is_array(env, args[4], &is_mvals_arr);
+  if (!is_keys_arr || !is_handles_arr || !is_mkeys_arr || !is_mvals_arr) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveSafetensors expects key/handle/metadata arrays");
+  }
+
+  uint32_t num_tensors = 0, num_handles = 0, num_mkeys = 0, num_mvals = 0;
+  napi_get_array_length(env, args[1], &num_tensors);
+  napi_get_array_length(env, args[2], &num_handles);
+  napi_get_array_length(env, args[3], &num_mkeys);
+  napi_get_array_length(env, args[4], &num_mvals);
+
+  if (num_tensors == 0 || num_tensors != num_handles || num_mkeys != num_mvals) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveSafetensors requires at least one tensor and matching key/value arrays");
+  }
+
+  char *path = ExtractUTF8String(env, args[0]);
+  if (path == NULL || path[0] == '\0') {
+    free(path);
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveSafetensors requires a non-empty file path");
+  }
+
+  mlx_map_string_to_array tensors_map = mlx_map_string_to_array_new();
+  mlx_map_string_to_string meta_map = mlx_map_string_to_string_new();
+  mlx_vector_array eval_vec = mlx_vector_array_new();
+
+  for (uint32_t i = 0; i < num_tensors; i++) {
+    napi_value k_val, h_val;
+    napi_get_element(env, args[1], i, &k_val);
+    napi_get_element(env, args[2], i, &h_val);
+
+    char *k_str = ExtractUTF8String(env, k_val);
+    mlx_array arr;
+    if (k_str == NULL || k_str[0] == '\0' || !ExtractMLXArray(env, h_val, &arr)) {
+      if (k_str != NULL && k_str[0] == '\0') {
+        ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Tensor key cannot be empty");
+      } else if (k_str == NULL) {
+        ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Tensor key must be a string");
+      }
+      free(k_str);
+      free(path);
+      mlx_map_string_to_array_free(tensors_map);
+      mlx_map_string_to_string_free(meta_map);
+      mlx_vector_array_free(eval_vec);
+      return NULL;
+    }
+
+    mlx_array contig = mlx_array_new();
+    pthread_mutex_lock(&g_eval_mutex);
+    int cs = mlx_contiguous(&contig, arr, false, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+    if (!CheckMLXStatus(env, cs, "MLX_ERR_IO")) {
+      free(k_str);
+      free(path);
+      if (contig.ctx != NULL) mlx_array_free(contig);
+      mlx_map_string_to_array_free(tensors_map);
+      mlx_map_string_to_string_free(meta_map);
+      mlx_vector_array_free(eval_vec);
+      return NULL;
+    }
+
+    mlx_map_string_to_array_insert(tensors_map, k_str, contig);
+    mlx_vector_array_append_value(eval_vec, contig);
+    mlx_array_free(contig);
+    free(k_str);
+  }
+
+  for (uint32_t i = 0; i < num_mkeys; i++) {
+    napi_value mk_val, mv_val;
+    napi_get_element(env, args[3], i, &mk_val);
+    napi_get_element(env, args[4], i, &mv_val);
+
+    char *mk_str = ExtractUTF8String(env, mk_val);
+    char *mv_str = ExtractUTF8String(env, mv_val);
+    if (mk_str == NULL || mv_str == NULL) {
+      free(mk_str);
+      free(mv_str);
+      free(path);
+      mlx_map_string_to_array_free(tensors_map);
+      mlx_map_string_to_string_free(meta_map);
+      mlx_vector_array_free(eval_vec);
+      return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Safetensors metadata keys and values must be strings");
+    }
+    mlx_map_string_to_string_insert(meta_map, mk_str, mv_str);
+    free(mk_str);
+    free(mv_str);
+  }
+
+  SafetensorsIOWork *w = (SafetensorsIOWork *)calloc(1, sizeof(SafetensorsIOWork));
+  if (w == NULL) {
+    free(path);
+    mlx_map_string_to_array_free(tensors_map);
+    mlx_map_string_to_string_free(meta_map);
+    mlx_vector_array_free(eval_vec);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Out of memory allocating SafetensorsIOWork");
+  }
+
+  w->path = path;
+  w->tensors_map = tensors_map;
+  w->meta_map = meta_map;
+  w->eval_vec = eval_vec;
+  w->is_save = true;
+  napi_create_reference(env, args[5], 1, &w->cb_ref);
+
+  napi_value res_name;
+  napi_create_string_utf8(env, "mlx-array:saveSafetensors", NAPI_AUTO_LENGTH, &res_name);
+  if (napi_create_async_work(env, NULL, res_name, Execute_SafetensorsIO, Complete_SafetensorsIO, w, &w->work) != napi_ok ||
+      napi_queue_async_work(env, w->work) != napi_ok) {
+    mlx_map_string_to_array_free(w->tensors_map);
+    mlx_map_string_to_string_free(w->meta_map);
+    mlx_vector_array_free(w->eval_vec);
+    free(w->path);
+    napi_delete_reference(env, w->cb_ref);
+    if (w->work != NULL) napi_delete_async_work(env, w->work);
+    free(w);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Failed to schedule saveSafetensors async work");
+  }
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value Export_LoadSafetensors(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  napi_valuetype cb_type;
+  if (napi_typeof(env, args[1], &cb_type) != napi_ok || cb_type != napi_function) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadSafetensors requires a callback function");
+  }
+
+  char *path = ExtractUTF8String(env, args[0]);
+  if (path == NULL || path[0] == '\0') {
+    free(path);
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadSafetensors requires a non-empty file path");
+  }
+
+  SafetensorsIOWork *w = (SafetensorsIOWork *)calloc(1, sizeof(SafetensorsIOWork));
+  if (w == NULL) {
+    free(path);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Out of memory allocating SafetensorsIOWork");
+  }
+
+  w->path = path;
+  w->is_save = false;
+  napi_create_reference(env, args[1], 1, &w->cb_ref);
+
+  napi_value res_name;
+  napi_create_string_utf8(env, "mlx-array:loadSafetensors", NAPI_AUTO_LENGTH, &res_name);
+  if (napi_create_async_work(env, NULL, res_name, Execute_SafetensorsIO, Complete_SafetensorsIO, w, &w->work) != napi_ok ||
+      napi_queue_async_work(env, w->work) != napi_ok) {
+    free(w->path);
+    napi_delete_reference(env, w->cb_ref);
+    if (w->work != NULL) napi_delete_async_work(env, w->work);
+    free(w);
+    return ThrowMLXError(env, "MLX_ERR_IO", "Failed to schedule loadSafetensors async work");
+  }
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+// ============================================================================
 // 6. MODULE INITIALIZATION (STRICTLY LAZY — NO METAL CALLS, NO CHDIR)
 // ============================================================================
 
@@ -2348,7 +2890,12 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("logSoftmax", Export_LogSoftmax),
     MLX_METHOD("topK", Export_TopK),
     MLX_METHOD("allocateAlignedBuffer", Export_AllocateAlignedBuffer),
-    MLX_METHOD("fromBufferZeroCopy", Export_FromBufferZeroCopy)
+    MLX_METHOD("fromBufferZeroCopy", Export_FromBufferZeroCopy),
+
+    MLX_METHOD("saveNpy", Export_SaveNpy),
+    MLX_METHOD("loadNpy", Export_LoadNpy),
+    MLX_METHOD("saveSafetensors", Export_SaveSafetensors),
+    MLX_METHOD("loadSafetensors", Export_LoadSafetensors)
   };
 
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

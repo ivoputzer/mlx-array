@@ -199,6 +199,25 @@ export declare class MLXArray extends MLXResource {
   toString (): string
 }
 
+export declare class SafetensorsBundle {
+  tensors: Record<string, MLXArray>
+  metadata: Record<string, string>
+  constructor (tensors: Record<string, MLXArray>, metadata: Record<string, string>)
+  readonly available: boolean
+  dispose (): number
+  [Symbol.dispose] (): void
+}
+
+export declare function disposeAll (container: unknown): number
+export declare function loadSafetensors (filePath: string): Promise<SafetensorsBundle>
+export declare function saveSafetensors (
+  filePath: string,
+  tensors: Record<string, MLXArray>,
+  metadata?: Record<string, string>
+): Promise<void>
+export declare function loadNpy (filePath: string): Promise<MLXArray>
+export declare function saveNpy (filePath: string, array: MLXArray): Promise<void>
+
 export declare function astype (a: MLXArray, targetDtype: DTypeName): MLXArray
 export declare function reshape (a: MLXArray, shape: readonly number[] | Int32Array): MLXArray
 export declare function flatten (a: MLXArray, startAxis?: number, endAxis?: number): MLXArray

@@ -34,6 +34,11 @@ export interface RawZeroCopyResult {
   isZeroCopy: boolean
 }
 
+export interface RawSafetensorsResult {
+  tensors: Record<string, NativeArrayHandle>
+  metadata: Record<string, string>
+}
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -171,6 +176,24 @@ export interface MLXDriver {
     shape: Int32Array,
     dtypeCode: number
   ): RawZeroCopyResult
+
+  saveNpy (filePath: string, handle: NativeArrayHandle, callback: (err: Error | null) => void): void
+  loadNpy (
+    filePath: string,
+    callback: (err: Error | null, handle: NativeArrayHandle | null) => void
+  ): void
+  saveSafetensors (
+    filePath: string,
+    tensorKeys: string[],
+    handles: NativeArrayHandle[],
+    metaKeys: string[],
+    metaValues: string[],
+    callback: (err: Error | null) => void
+  ): void
+  loadSafetensors (
+    filePath: string,
+    callback: (err: Error | null, result: RawSafetensorsResult | null) => void
+  ): void
 }
 
 declare const driver: MLXDriver

@@ -81,6 +81,14 @@ export {
   prepareImageTensor
 } from './lib/nn.js'
 export {
+  SafetensorsBundle,
+  disposeAll,
+  loadSafetensors,
+  saveSafetensors,
+  loadNpy,
+  saveNpy
+} from './lib/io.js'
+export {
   isMetalAvailable,
   deviceInfo,
   memorySnapshot,
