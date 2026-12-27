@@ -54,6 +54,11 @@ FetchContent_MakeAvailable(mlx_c)
 
 add_library(mlx_node_addon MODULE
   native/binding.c
+  native/bridge_common.c
+  native/fast_quant.c
+  native/random_ops.c
+  native/fft_conv.c
+  native/linalg_sort.c
   native/metal_check.m
 )
 

@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import driver from '../../driver.js'
+import { DTYPE_TO_CODE } from '../../lib/dtype.js'
 import {
   DType,
   MLXError,
@@ -8,6 +10,11 @@ import {
   memorySnapshot,
   clearCache,
   tidy,
+  asyncTidy,
+  evalAsync,
+  add,
+  mul,
+  sum,
   array,
   scalar,
   zeros,
@@ -135,6 +142,56 @@ describe('native tensor creation & memory lifecycle on Apple Silicon Metal', { s
       afterActive,
       baselineActive,
       `Expected active Unified Memory to return to ${baselineActive} B, got ${afterActive} B`
+    )
+  })
+
+  it('runs concurrent interleaved asyncTidy() + evalAsync() GPU pipelines with 0 B active memory leak', async () => {
+    const warm = zeros([128, 128])
+    await evalAsync(warm)
+    warm.dispose()
+    clearCache()
+
+    const baselineActive = memorySnapshot().active
+
+    const workers = Array.from({ length: 24 }, (_, idx) =>
+      asyncTidy(async () => {
+        const a = full([64, 64], idx + 1, { dtype: 'float32' })
+        const b = ones([64, 64], { dtype: 'float32' })
+        const c = tidy(() => add(mul(a, 2), b))
+        await evalAsync(c)
+        const total = sum(c)
+        await evalAsync(total)
+        return total
+      })
+    )
+
+    const results = await Promise.all(workers)
+    for (let idx = 0; idx < results.length; idx++) {
+      using r = results[idx]
+      const expected = ((idx + 1) * 2 + 1) * 64 * 64
+      assert.equal(r.item(), expected)
+    }
+
+    clearCache()
+    const afterActive = memorySnapshot().active
+    assert.equal(
+      afterActive,
+      baselineActive,
+      `Expected 0 B active Unified Memory leak after concurrent asyncTidy, baseline=${baselineActive} B, got=${afterActive} B`
+    )
+  })
+
+  it('rejects overflowing and negative int32 shape dimensions cleanly in native ExtractShapeInt32', () => {
+    const overflowingShape = new Int32Array([65536, 65536, 65536, 65536, 65536])
+    assert.throws(
+      () => driver.zeros(overflowingShape, DTYPE_TO_CODE.float32),
+      err => err.code === ERR_CODES.SHAPE_MISMATCH && /overflow/i.test(err.message)
+    )
+
+    const negativeShape = new Int32Array([4, -2])
+    assert.throws(
+      () => driver.zeros(negativeShape, DTYPE_TO_CODE.float32),
+      err => err.code === ERR_CODES.SHAPE_MISMATCH
     )
   })
 })

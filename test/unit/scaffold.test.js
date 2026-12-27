@@ -23,6 +23,7 @@ describe('package scaffold invariants', () => {
     assert.deepEqual(pkg.files, [
       'LICENSE',
       'NOTICE',
+      'README.md',
       'index.js',
       'index.d.ts',
       'driver.js',
@@ -46,5 +47,18 @@ describe('package scaffold invariants', () => {
     assert.match(ciYaml, /runs-on:\s*macos-latest/)
     assert.match(ciYaml, /if:\s*github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/)
     assert.match(ciYaml, /gh release upload edge \.\/mlx\.node \.\/default\.metallib --clobber/)
+  })
+
+  it('maintains MIT license and third-party static linkage attributions in LICENSE and NOTICE', async () => {
+    const licenseText = await readFile(new URL('../../LICENSE', import.meta.url), 'utf8')
+    const noticeText = await readFile(new URL('../../NOTICE', import.meta.url), 'utf8')
+
+    assert.match(licenseText, /^MIT License/m)
+    assert.match(licenseText, /Copyright \(c\) 2026 Ivo von Putzer Reibegg/)
+
+    assert.match(noticeText, /Copyright \(c\) 2023 Apple Inc\./)
+    assert.match(noticeText, /Copyright \(c\) 2023 ml-explore/)
+    assert.match(noticeText, /metal-cpp/)
+    assert.match(noticeText, /Apache License, Version 2\.0/)
   })
 })

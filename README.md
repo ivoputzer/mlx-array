@@ -4,7 +4,7 @@ Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math fo
 
 - **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 22.16.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
 - **Focused AI & media surface**: implements the sharp, high-leverage tensor primitives needed for **Semantic Embeddings & RAG**, **Vision/Audio Media Preparation**, and **Safetensors / NPY Disk I/O**—without a 2,000-method Python clone.
-- **Deterministic Unified Memory lifecycle**: first-class Node 22+ `using` (`[Symbol.dispose]`), `tidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
+- **Deterministic Unified Memory lifecycle**: first-class Node 22+ `using` (`[Symbol.dispose]`), `tidy()` and `asyncTidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
 - **Never crashes the Node process**: lazy Metal device initialization (`import 'mlx-array'` succeeds even on headless/sandboxed CI without a GPU) and thread-local `mlx-c` exception trapping turning every invalid shape, dtype, or path into a typed `MLXError` (`err.code = 'MLX_ERR_*'`).
 
 ---
@@ -188,7 +188,7 @@ import { loadSafetensors, saveSafetensors, slice } from 'mlx-array'
 | Category | Exports |
 | :--- | :--- |
 | **Core & Types** | `MLXResource`, `MLXArray`, `SafetensorsBundle`, `MLXError`, `ERR_CODES`, `DType`, `version` |
-| **Lifecycle & Memory** | `tidy`, `keep`, `disposeAll`, `isMLXArray`, `isMetalAvailable`, `deviceInfo`, `memorySnapshot`, `clearCache`, `resetPeakMemory`, `setCacheLimit`, `setMemoryLimit`, `formatBytes`, `formatMemory` |
+| **Lifecycle & Memory** | `tidy`, `asyncTidy`, `keep`, `disposeAll`, `isMLXArray`, `isMetalAvailable`, `deviceInfo`, `memorySnapshot`, `clearCache`, `resetPeakMemory`, `setCacheLimit`, `setMemoryLimit`, `formatBytes`, `formatMemory` |
 | **Creation & Zero-Copy** | `array`, `scalar`, `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`, `createAlignedBuffer`, `createAlignedFloat32Array`, `fromBufferZeroCopy` |
 | **Evaluation & Casting** | `evalSync`, `evalAsync` (supports `{ signal }`), `astype` |
 | **Shape & Indexing** | `reshape`, `flatten`, `squeeze`, `expandDims`, `transpose` (plus `.T`), `broadcastTo`, `contiguous`, `slice`, `take`, `concat`, `stack`, `split` |

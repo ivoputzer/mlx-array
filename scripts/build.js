@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, readdirSync } from 'node:fs'
+import { copyFileSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -7,6 +7,14 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const buildDir = path.join(rootDir, '.build')
 const nodeIncludeDir = path.join(process.execPath, '..', '..', 'include', 'node')
 const cmakeOnly = process.argv.includes('--cmake-only')
+
+const FETCHCONTENT_DEPS = [
+  ['FETCHCONTENT_SOURCE_DIR_MLX_C', 'mlx_c-src'],
+  ['FETCHCONTENT_SOURCE_DIR_MLX', 'mlx-src'],
+  ['FETCHCONTENT_SOURCE_DIR_METAL_CPP', 'metal_cpp-src'],
+  ['FETCHCONTENT_SOURCE_DIR_FMT', 'fmt-src'],
+  ['FETCHCONTENT_SOURCE_DIR_JSON', 'json-src']
+]
 
 function resolveBuildEnv () {
   const env = { ...process.env }
@@ -36,6 +44,65 @@ function resolveBuildEnv () {
   return env
 }
 
+function collectCandidateDepsDirs (env) {
+  const candidates = new Set()
+
+  if (env.MLX_DEPS_CACHE_DIR) {
+    candidates.add(path.resolve(rootDir, env.MLX_DEPS_CACHE_DIR))
+  }
+
+  candidates.add(path.join(buildDir, '_deps'))
+
+  const commonGit = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    env
+  })
+  if (commonGit.status === 0 && commonGit.stdout) {
+    const commonDir = path.resolve(rootDir, commonGit.stdout.trim())
+    candidates.add(path.resolve(commonDir, '..', '.build', '_deps'))
+  }
+
+  const originRemote = spawnSync('git', ['config', '--get', 'remote.origin.url'], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    env
+  })
+  if (originRemote.status === 0 && originRemote.stdout) {
+    const rawOrigin = originRemote.stdout.trim()
+    if (rawOrigin && !/^(?:https?|ssh|git):\/\/|^[^/]+@[^:]+:/.test(rawOrigin)) {
+      const originPath = path.resolve(rootDir, rawOrigin)
+      const originRoot = path.basename(originPath) === '.git' ? path.dirname(originPath) : originPath
+      candidates.add(path.join(originRoot, '.build', '_deps'))
+    }
+  }
+
+  candidates.add(path.join(path.dirname(rootDir), 'mlx-array', '.build', '_deps'))
+
+  return [...candidates]
+}
+
+function resolveCachedFetchContentArgs (env) {
+  const candidateDirs = collectCandidateDepsDirs(env)
+  const flags = []
+
+  for (const [cmakeVar, subdir] of FETCHCONTENT_DEPS) {
+    for (const depsDir of candidateDirs) {
+      const srcDir = path.join(depsDir, subdir)
+      try {
+        if (existsSync(srcDir) && readdirSync(srcDir).length > 0) {
+          flags.push(`-D${cmakeVar}=${srcDir}`)
+          break
+        }
+      } catch {
+        // Ignore unreadable candidate directories
+      }
+    }
+  }
+
+  return flags
+}
+
 function findMetallib (dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
@@ -52,6 +119,7 @@ function findMetallib (dir) {
 const env = resolveBuildEnv()
 
 if (!existsSync(path.join(buildDir, 'CMakeCache.txt')) || cmakeOnly) {
+  const fetchContentArgs = resolveCachedFetchContentArgs(env)
   execFileSync(
     'cmake',
     [
@@ -60,7 +128,8 @@ if (!existsSync(path.join(buildDir, 'CMakeCache.txt')) || cmakeOnly) {
       '-B',
       buildDir,
       '-DCMAKE_BUILD_TYPE=Release',
-      `-DNODE_INCLUDE_DIR=${nodeIncludeDir}`
+      `-DNODE_INCLUDE_DIR=${nodeIncludeDir}`,
+      ...fetchContentArgs
     ],
     { cwd: rootDir, stdio: 'inherit', env }
   )
@@ -77,7 +146,14 @@ if (!cmakeOnly) {
   if (!existsSync(builtAddon)) {
     throw new Error(`Expected built addon at ${builtAddon}`)
   }
-  copyFileSync(builtAddon, path.join(rootDir, 'mlx.node'))
+  const destAddon = path.join(rootDir, 'mlx.node')
+  rmSync(destAddon, { force: true })
+  copyFileSync(builtAddon, destAddon)
+  execFileSync('codesign', ['--force', '--sign', '-', './mlx.node'], {
+    cwd: rootDir,
+    stdio: 'inherit',
+    env
+  })
 
   const builtMetallib = findMetallib(buildDir)
   if (!builtMetallib) {

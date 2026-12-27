@@ -27,6 +27,7 @@
   "files": [
     "LICENSE",
     "NOTICE",
+    "README.md",
     "index.js",
     "index.d.ts",
     "driver.js",

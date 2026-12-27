@@ -514,6 +514,13 @@ export declare function isMLXArray (value: unknown): value is MLXArray
  */
 export declare function tidy<T> (fn: () => T): T
 
+/**
+ * Executes an async (or synchronous) graph/evaluation workflow `fn()` inside an isolated `AsyncLocalStorage` scope,
+ * automatically `.dispose()`ing every intermediate `MLXArray` created across `await` boundaries except those returned
+ * directly or inside arrays, plain objects, `Map`s, `Set`s, `SafetensorsBundle`s, or marked via `keep()`.
+ */
+export declare function asyncTidy<T> (fn: () => T | PromiseLike<T>): Promise<Awaited<T>>
+
 /** Marks `tensor` inside an active `tidy()` scope so it is not automatically disposed when `tidy()` exits. */
 export declare function keep<T extends MLXArray> (tensor: T): T
 

@@ -10,7 +10,8 @@ const driverDts = await readFile(new URL('../../driver.d.ts', import.meta.url), 
 describe('TypeScript .d.ts export parity with runtime modules', () => {
   it('declares every runtime export of index.js in index.d.ts', () => {
     const runtimeExports = Object.keys(mx).sort()
-    assert.ok(runtimeExports.length >= 65, `Expected >= 65 public exports, found ${runtimeExports.length}`)
+    assert.ok(runtimeExports.length >= 66, `Expected >= 66 public exports, found ${runtimeExports.length}`)
+    assert.ok(runtimeExports.includes('asyncTidy'), 'Expected asyncTidy to be exported from index.js')
 
     for (const name of runtimeExports) {
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
