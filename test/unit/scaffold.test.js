@@ -23,6 +23,7 @@ describe('package scaffold invariants', () => {
     assert.deepEqual(pkg.files, [
       'LICENSE',
       'NOTICE',
+      'README.md',
       'index.js',
       'index.d.ts',
       'driver.js',
