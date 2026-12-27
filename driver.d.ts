@@ -15,6 +15,8 @@ export interface RawMemorySnapshot {
   cacheLimit: number
 }
 
+export type NativeArrayHandle = object
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -24,6 +26,29 @@ export interface MLXDriver {
   clearCache (): void
   setCacheLimit (bytes: number): number
   setMemoryLimit (bytes: number): number
+
+  freeArray (handle: NativeArrayHandle): boolean
+  arrayShape (handle: NativeArrayHandle): number[]
+  arrayDtype (handle: NativeArrayHandle): number
+  arraySize (handle: NativeArrayHandle): number
+  arrayItemsize (handle: NativeArrayHandle): number
+  arrayNbytes (handle: NativeArrayHandle): number
+
+  fromTypedArray (
+    data: ArrayBufferView,
+    shape: Int32Array,
+    srcDtypeCode: number,
+    targetDtypeCode: number
+  ): NativeArrayHandle
+  fromScalarBool (value: boolean, targetDtypeCode: number): NativeArrayHandle
+  fromScalarInt (value: number, targetDtypeCode: number): NativeArrayHandle
+  fromScalarFloat (value: number, targetDtypeCode: number): NativeArrayHandle
+  zeros (shape: Int32Array, dtypeCode: number): NativeArrayHandle
+  ones (shape: Int32Array, dtypeCode: number): NativeArrayHandle
+  full (shape: Int32Array, valueHandle: NativeArrayHandle, dtypeCode: number): NativeArrayHandle
+  arange (start: number, stop: number, step: number, dtypeCode: number): NativeArrayHandle
+  linspace (start: number, stop: number, num: number, dtypeCode: number): NativeArrayHandle
+  eye (n: number, m: number, k: number, dtypeCode: number): NativeArrayHandle
 }
 
 declare const driver: MLXDriver

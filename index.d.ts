@@ -18,6 +18,82 @@ export declare class MLXError extends Error {
   constructor (code: string, message: string, options?: ErrorOptions)
 }
 
+export type DTypeName =
+  | 'bool'
+  | 'uint8'
+  | 'uint16'
+  | 'uint32'
+  | 'int8'
+  | 'int16'
+  | 'int32'
+  | 'int64'
+  | 'float16'
+  | 'bfloat16'
+  | 'float32'
+
+export declare const DType: Readonly<{
+  [K in DTypeName]: K
+}>
+
+export interface DTypeOptions {
+  dtype?: DTypeName
+}
+
+export declare class MLXResource {
+  constructor (ref: object)
+  readonly ref: object | null
+  readonly available: boolean
+  assertAvailable (): void
+  dispose (): boolean
+  [Symbol.dispose] (): void
+}
+
+export declare class MLXArray extends MLXResource {
+  readonly shape: number[]
+  readonly ndim: number
+  readonly dtype: DTypeName
+  readonly size: number
+  readonly itemsize: number
+  readonly nbytes: number
+  toString (): string
+}
+
+export declare function isMLXArray (value: unknown): value is MLXArray
+export declare function tidy<T> (fn: () => T): T
+export declare function keep<T extends MLXArray> (tensor: T): T
+
+export declare function scalar (value: number | boolean | bigint, options?: DTypeOptions | DTypeName): MLXArray
+export declare function array (
+  input: ArrayBufferView | unknown[] | number | boolean | bigint,
+  shapeOrOptions?: readonly number[] | Int32Array | DTypeOptions | DTypeName,
+  options?: DTypeOptions | DTypeName
+): MLXArray
+export declare function zeros (shape: readonly number[] | Int32Array, options?: DTypeOptions | DTypeName): MLXArray
+export declare function ones (shape: readonly number[] | Int32Array, options?: DTypeOptions | DTypeName): MLXArray
+export declare function full (
+  shape: readonly number[] | Int32Array,
+  fillValue: number | boolean | bigint | MLXArray,
+  options?: DTypeOptions | DTypeName
+): MLXArray
+export declare function arange (
+  startOrStop: number,
+  stopOrOptions?: number | DTypeOptions | DTypeName,
+  stepOrOptions?: number | DTypeOptions | DTypeName,
+  options?: DTypeOptions | DTypeName
+): MLXArray
+export declare function linspace (
+  start: number,
+  stop: number,
+  numOrOptions?: number | DTypeOptions | DTypeName,
+  options?: DTypeOptions | DTypeName
+): MLXArray
+export declare function eye (
+  n: number,
+  mOrOptions?: number | DTypeOptions | DTypeName,
+  kOrOptions?: number | DTypeOptions | DTypeName,
+  options?: DTypeOptions | DTypeName
+): MLXArray
+
 export interface DeviceInfo {
   deviceName: string
   architecture: string
