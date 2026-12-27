@@ -21,6 +21,8 @@ describe('package scaffold invariants', () => {
 
   it('whitelists strictly runtime and type entry files for npm pack', () => {
     assert.deepEqual(pkg.files, [
+      'LICENSE',
+      'NOTICE',
       'index.js',
       'index.d.ts',
       'driver.js',

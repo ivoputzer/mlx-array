@@ -76,11 +76,14 @@ Measured via `npm run bench` on an **Apple M4 Pro** (`applegpu_g16s`, 24 GB Unif
 | Workload | Implementation | Median Latency | Throughput | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
 | **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | Pure V8 `Float32Array` loop | `45.10 ms` | `6.8 GB/s` | `1.0×` |
-| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float32`) | **`3.40 ms`** | **`90.3 GB/s`** | **`13.3×`** |
-| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float16`) | **`2.83 ms`** | `54.3 GB/s` | **`15.9×`** |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float32`) | **`3.40 ms`** | **`90.3 GB/s`** (`294 q/s`) | **`13.3×`** |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float16`) | **`2.83 ms`** | `54.3 GB/s` (**`353 q/s`**) | **`15.9×`** |
 | **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float32`) | `3.73 ms` | **`4.60 TFLOPS`** | — |
 | **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float16`) | **`3.34 ms`** | **`5.15 TFLOPS`** | — |
 | **Memory Stability** (`10,000` consecutive `tidy()` RAG batches) | `mlx-array` Metal | `327.9 µs/batch` | **`0 B` active delta** | — |
+
+> **Why does `float16` RAG show `54.3 GB/s` vs. `float32`'s `90.3 GB/s` while running faster?**
+> A `float16` corpus transfers **half the bytes** per query (`153.6 MB` vs. `307.2 MB`), so fixed kernel launch + top-K reduction overhead represents a larger share of the `2.83 ms` runtime—delivering **`353 queries/sec`** vs. **`294 queries/sec`** in `float32` while cutting Unified Memory usage by 50%.
 
 ---
 
@@ -89,23 +92,30 @@ Measured via `npm run bench` on an **Apple M4 Pro** (`applegpu_g16s`, 24 GB Unif
 ### 1. In-Memory Semantic Search / RAG (`l2Normalize` + `cosineSimilarity` + `topK`)
 
 ```js
-import { array, l2Normalize, cosineSimilarity, topK, tidy } from 'mlx-array'
+import { array, evalAsync, l2Normalize, cosineSimilarity, topK, tidy } from 'mlx-array'
 
 // Pre-normalize your document corpus once (e.g. 100,000 embeddings of width 768)
 // Cast to float16 to cut Unified Memory footprint and bandwidth in half!
 using rawCorpus = array(corpusFloat32Buffer, [100_000, 768])
 using corpus = tidy(() => l2Normalize(rawCorpus).astype('float16'))
 
-function search (queryFloat32, k = 5) {
-  return tidy(() => {
+// Non-blocking async search: builds the lazy graph synchronously inside `tidy()`,
+// then executes on Metal off the V8 event loop via `evalAsync()`!
+async function searchAsync (queryFloat32, k = 5) {
+  const { values, indices } = tidy(() => {
     const q = l2Normalize(array(queryFloat32, [768])).astype('float16')
     const scores = cosineSimilarity(q, corpus, { normalized: true })
-    const { values, indices } = topK(scores, k) // Guaranteed strictly descending!
-    return {
-      ids: indices.toTypedArray(),      // Int32Array(5)
-      scores: values.toFloat32Array()   // Float32Array(5) — GPU-cast from float16
-    }
+    return topK(scores, k) // Guaranteed strictly descending!
   })
+  using topValues = values
+  using topIndices = indices
+
+  await evalAsync(topValues, topIndices)
+
+  return {
+    ids: topIndices.toTypedArray(),    // Int32Array(5)
+    scores: topValues.toFloat32Array() // Float32Array(5) — GPU-cast from float16
+  }
 }
 ```
 
@@ -233,4 +243,4 @@ import { loadSafetensors, saveSafetensors, slice } from 'mlx-array'
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) — see [NOTICE](./NOTICE) for third-party attributions covering statically linked MLX components.

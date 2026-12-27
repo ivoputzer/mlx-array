@@ -13,6 +13,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJC_STANDARD 11)
 
 # Read exact package version (including prerelease tags like -draft.0) from package.json
+# Track package.json as a configure dependency so version bumps auto-rebuild binding.c!
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/package.json")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/package.json" MLX_ARRAY_PKG_JSON)
 string(JSON MLX_ARRAY_PKG_VERSION GET "${MLX_ARRAY_PKG_JSON}" "version")
 

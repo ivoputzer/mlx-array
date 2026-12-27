@@ -71,6 +71,9 @@ describe('native addon build & standalone linkage', () => {
       const packedPaths = packInfo.files.map(f => f.path)
 
       assert.ok(packedPaths.includes('package.json'))
+      assert.ok(packedPaths.includes('LICENSE'))
+      assert.ok(packedPaths.includes('NOTICE'))
+      assert.ok(packedPaths.includes('README.md'))
       assert.ok(packedPaths.includes('index.js'))
       assert.ok(packedPaths.includes('driver.js'))
       assert.ok(packedPaths.includes('mlx.node'))
@@ -78,8 +81,9 @@ describe('native addon build & standalone linkage', () => {
 
       const allowedExact = new Set([
         'LICENSE',
+        'NOTICE',
         'package.json',
-        'readme.md',
+        'README.md',
         'index.js',
         'index.d.ts',
         'driver.js',

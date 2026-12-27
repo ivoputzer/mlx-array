@@ -1,0 +1,19 @@
+mlx-array Third-Party Notices
+=============================
+
+Prebuilt binary distributions of mlx-array (mlx.node and default.metallib)
+statically link or incorporate compiled code from the following open-source
+projects:
+
+1. MLX (https://github.com/ml-explore/mlx)
+   Copyright (c) 2023 Apple Inc.
+   Licensed under the MIT License.
+
+2. MLX-C (https://github.com/ml-explore/mlx-c)
+   Copyright (c) 2023 ml-explore
+   Licensed under the MIT License.
+
+3. metal-cpp (https://developer.apple.com/metal/cpp/)
+   Copyright 2020-2024 Apple Inc.
+   Licensed under the Apache License, Version 2.0
+   (http://www.apache.org/licenses/LICENSE-2.0).
