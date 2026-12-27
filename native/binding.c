@@ -260,12 +260,20 @@ static bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr,
     ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape must be passed as an Int32Array");
     return false;
   }
+  if (len > (size_t)INT_MAX) {
+    ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape rank exceeds INT_MAX");
+    return false;
+  }
 
   const int *dims = len > 0 ? (const int *)((const char *)data + byte_offset) : NULL;
   size_t prod = 1;
   for (size_t i = 0; i < len; i++) {
     if (dims[i] < 0) {
       ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape dimensions must be non-negative");
+      return false;
+    }
+    if (dims[i] > 0 && prod > SIZE_MAX / (size_t)dims[i]) {
+      ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape element count overflows size_t");
       return false;
     }
     prod *= (size_t)dims[i];
@@ -323,7 +331,9 @@ static napi_value CastAndWrapIfNeeded(napi_env env, mlx_array arr, mlx_dtype tar
     return WrapMLXArray(env, arr);
   }
   mlx_array casted = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
   int status = mlx_astype(&casted, arr, target_dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   mlx_array_free(arr);
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
     if (casted.ctx != NULL) mlx_array_free(casted);
@@ -699,8 +709,11 @@ static napi_value Export_Zeros(napi_env env, napi_callback_info info) {
   mlx_dtype dtype;
   if (!ExtractDtypeArg(env, args[1], &dtype)) return NULL;
 
+  int dummy = 0;
   mlx_array out = mlx_array_new();
-  int status = mlx_zeros(&out, shape, (size_t)ndim, dtype, g_gpu_stream);
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_zeros(&out, ndim > 0 ? shape : &dummy, (size_t)ndim, dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
@@ -720,8 +733,11 @@ static napi_value Export_Ones(napi_env env, napi_callback_info info) {
   mlx_dtype dtype;
   if (!ExtractDtypeArg(env, args[1], &dtype)) return NULL;
 
+  int dummy = 0;
   mlx_array out = mlx_array_new();
-  int status = mlx_ones(&out, shape, (size_t)ndim, dtype, g_gpu_stream);
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_ones(&out, ndim > 0 ? shape : &dummy, (size_t)ndim, dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
@@ -744,8 +760,11 @@ static napi_value Export_Full(napi_env env, napi_callback_info info) {
   mlx_dtype dtype;
   if (!ExtractDtypeArg(env, args[2], &dtype)) return NULL;
 
+  int dummy = 0;
   mlx_array out = mlx_array_new();
-  int status = mlx_full(&out, shape, (size_t)ndim, vals, dtype, g_gpu_stream);
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_full(&out, ndim > 0 ? shape : &dummy, (size_t)ndim, vals, dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
@@ -772,7 +791,9 @@ static napi_value Export_Arange(napi_env env, napi_callback_info info) {
   if (!ExtractDtypeArg(env, args[3], &dtype)) return NULL;
 
   mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
   int status = mlx_arange(&out, start, stop, step, dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_INVALID_ARG")) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
@@ -799,7 +820,9 @@ static napi_value Export_Linspace(napi_env env, napi_callback_info info) {
   if (!ExtractDtypeArg(env, args[3], &dtype)) return NULL;
 
   mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
   int status = mlx_linspace(&out, start, stop, (int)num, dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_INVALID_ARG")) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
@@ -826,7 +849,9 @@ static napi_value Export_Eye(napi_env env, napi_callback_info info) {
   if (!ExtractDtypeArg(env, args[3], &dtype)) return NULL;
 
   mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
   int status = mlx_eye(&out, (int)n, (int)m, (int)k, dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
@@ -2283,20 +2308,30 @@ static void Execute_NpyIO(napi_env env, void *data) {
       return;
     }
     ResetMLXError();
+    pthread_mutex_lock(&g_eval_mutex);
     int ss = mlx_save(w->path, w->arr);
-    if (ss != 0 || tls_has_error) {
+    bool save_err = (ss != 0 || tls_has_error);
+    if (save_err) {
       snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to save .npy file");
       ResetMLXError();
+    }
+    pthread_mutex_unlock(&g_eval_mutex);
+    if (save_err) {
       w->ok = false;
       return;
     }
     w->ok = true;
   } else {
     ResetMLXError();
+    pthread_mutex_lock(&g_eval_mutex);
     int ls = mlx_load(&w->arr, w->path, g_cpu_stream);
-    if (ls != 0 || tls_has_error || w->arr.ctx == NULL) {
+    bool load_err = (ls != 0 || tls_has_error || w->arr.ctx == NULL);
+    if (load_err) {
       snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to load .npy file");
       ResetMLXError();
+    }
+    pthread_mutex_unlock(&g_eval_mutex);
+    if (load_err) {
       if (w->arr.ctx != NULL) {
         mlx_array_free(w->arr);
         w->arr.ctx = NULL;
@@ -2480,10 +2515,15 @@ static void Execute_SafetensorsIO(napi_env env, void *data) {
       return;
     }
     ResetMLXError();
+    pthread_mutex_lock(&g_eval_mutex);
     int ss = mlx_save_safetensors(w->path, w->tensors_map, w->meta_map);
-    if (ss != 0 || tls_has_error) {
+    bool save_err = (ss != 0 || tls_has_error);
+    if (save_err) {
       snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to save .safetensors file");
       ResetMLXError();
+    }
+    pthread_mutex_unlock(&g_eval_mutex);
+    if (save_err) {
       w->ok = false;
       return;
     }
@@ -2492,10 +2532,15 @@ static void Execute_SafetensorsIO(napi_env env, void *data) {
     w->tensors_map = mlx_map_string_to_array_new();
     w->meta_map = mlx_map_string_to_string_new();
     ResetMLXError();
+    pthread_mutex_lock(&g_eval_mutex);
     int ls = mlx_load_safetensors(&w->tensors_map, &w->meta_map, w->path, g_cpu_stream);
-    if (ls != 0 || tls_has_error) {
+    bool load_err = (ls != 0 || tls_has_error);
+    if (load_err) {
       snprintf(w->err, sizeof(w->err), "%s", tls_mlx_error[0] ? tls_mlx_error : "Failed to load .safetensors file");
       ResetMLXError();
+    }
+    pthread_mutex_unlock(&g_eval_mutex);
+    if (load_err) {
       w->ok = false;
       return;
     }
