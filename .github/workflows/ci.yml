@@ -14,6 +14,17 @@ permissions:
 jobs:
   build-test-release:
     runs-on: macos-latest
+    timeout-minutes: 20
+
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CMAKE_C_COMPILER_LAUNCHER: "ccache"
+      CMAKE_CXX_COMPILER_LAUNCHER: "ccache"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: "content"
+      CCACHE_SLOPPINESS: "pch_defines,time_macros"
+      CCACHE_MAXSIZE: "1G"
 
     steps:
       - uses: actions/checkout@v4
@@ -26,27 +37,77 @@ jobs:
           registry-url: https://registry.npmjs.org
           cache: npm
 
-      - name: Ensure Xcode MetalToolchain is available
+      - name: Read package.json metadata
+        id: pkg
         run: |
-          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
+          node <<'EOF'
+          const fs = require('node:fs')
+          const p = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+          const version = typeof p.version === 'string' ? p.version : ''
+          const isRelease = p.private !== true && /^\d+\.\d+\.\d+$/.test(version) && version !== '0.0.0'
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `json=${JSON.stringify({ name: p.name, version, private: p.private === true })}\n`)
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `is_release=${isRelease}\n`)
+          EOF
 
-      - name: Cache CMake & MLX build artifacts
+      - name: Preflight Xcode MetalToolchain
+        run: |
+          xcrun -sdk macosx metal -v || (xcodebuild -downloadComponent MetalToolchain && xcrun -sdk macosx metal -v)
+
+      - name: Install Ninja and ccache
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew list ninja &>/dev/null && brew list ccache &>/dev/null || brew install ninja ccache
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+
+      - name: Cache ccache C/C++ objects
         uses: actions/cache@v4
         with:
-          path: .build
-          key: cmake-mlx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'native/**', 'scripts/build.js') }}
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'package.json', 'native/**') }}
           restore-keys: |
-            cmake-mlx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt') }}-
-            cmake-mlx-${{ runner.os }}-${{ runner.arch }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'native/**') }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt') }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-
 
-      - run: npm ci
-      - run: npm run build
-      - run: npm run lint
-      - run: npx --yes --package=typescript tsc --noEmit -p test/types/tsconfig.json
-      - run: npm test
-      - run: npm pack --dry-run
+      - name: Reset ccache statistics
+        run: |
+          ccache --max-size=1G
+          ccache --zero-stats
+
+      - name: Cache MLX FetchContent sources & compiled metallib
+        uses: actions/cache@v4
+        with:
+          path: .build/_deps
+          key: mlx-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            mlx-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      - name: Build native MLX N-API addon
+        run: |
+          npm run build
+          ccache --show-stats
+
+      - name: Verify Mach-O linkage and code signature
+        run: |
+          otool -L ./mlx.node
+          codesign --verify --strict ./mlx.node
+
+      - name: Lint ESM source (neostandard)
+        run: npm run lint
+
+      - name: Typecheck TypeScript declarations
+        run: npx --yes --package=typescript tsc --noEmit -p test/types/tsconfig.json
+
+      - name: Run Tier-1 unit and Tier-2 Metal GPU test suites
+        run: npm test
+
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run
 
       - name: Upload edge prebuilt binaries (mlx.node + default.metallib)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -61,23 +122,23 @@ jobs:
           gh release upload edge ./mlx.node ./default.metallib --clobber
 
       - name: Publish release version to npm with provenance
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pkg.outputs.is_release == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PKG_NAME: ${{ fromJSON(steps.pkg.outputs.json).name }}
+          PKG_VERSION: ${{ fromJSON(steps.pkg.outputs.json).version }}
+          PKG_PRIVATE: ${{ fromJSON(steps.pkg.outputs.json).private }}
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          case "$VERSION" in
-            *-draft.*)
-              echo "Skipping npm publish for draft version $VERSION"
-              exit 0
-              ;;
-          esac
+          if [ "$PKG_PRIVATE" = "true" ] || [ "$PKG_VERSION" = "0.0.0" ] || ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to publish non-release version '$PKG_VERSION' (private=$PKG_PRIVATE)"
+            exit 1
+          fi
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
             echo "Skipping npm publish (NPM_TOKEN not configured)"
             exit 0
           fi
-          if npm view "mlx-array@$VERSION" version >/dev/null 2>&1; then
-            echo "mlx-array@$VERSION is already published on npm"
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${PKG_VERSION} is already published on npm"
             exit 0
           fi
           npm publish --provenance --access public
