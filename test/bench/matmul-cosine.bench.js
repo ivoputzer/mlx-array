@@ -7,12 +7,27 @@ import {
   clearCache,
   formatBytes,
   tidy,
+  disposeAll,
   array,
+  ones,
   evalSync,
+  add,
+  mul,
+  reshape,
+  transpose,
   matmul,
   l2Normalize,
   cosineSimilarity,
-  topK
+  topK,
+  silu,
+  fastRmsNorm,
+  fastRope,
+  fastScaledDotProductAttention,
+  quantize,
+  quantizedMatmul,
+  randomKey,
+  randomSplit,
+  randomNormal
 } from '../../index.js'
 
 function median (samples) {
@@ -115,8 +130,8 @@ function runBenchmarks () {
     const v8Gbs = (corpusBytesF32 / 1e9) / (v8Ms / 1000)
 
     // MLX Metal GPU float32 (pre-normalized corpus in Unified Memory)
-    using qF32 = l2Normalize(array(queryBuf, [dim]))
-    using cF32 = l2Normalize(array(corpusBuf, [numDocs, dim]))
+    using qF32 = tidy(() => l2Normalize(array(queryBuf, [dim])))
+    using cF32 = tidy(() => l2Normalize(array(corpusBuf, [numDocs, dim])))
     evalSync(qF32, cF32)
 
     function gpuRagF32 () {
@@ -240,23 +255,210 @@ function runBenchmarks () {
   }
 
   // ----------------------------------------------------------------------------
-  // Benchmark 3: Memory Stability Stress Test (10,000 consecutive tidy() batches)
+  // Benchmark 3: 4-Bit Quantized LLM Decoder Layer (dim=4096, GQA 32/8, FFN=14336)
+  // ----------------------------------------------------------------------------
+  {
+    const dim = 4096
+    const nHeads = 32
+    const nKvHeads = 8
+    const headDim = 128
+    const kvDim = nKvHeads * headDim
+    const ffnDim = 14336
+    const groupSize = 64
+    const bits = 4
+    const kvCacheLen = 512
+    const prefillLen = 128
+
+    console.log(`3. 4-Bit Quantized LLM Decoder Layer (dim=${dim}, GQA ${nHeads}Q/${nKvHeads}KVx${headDim}, FFN=${ffnDim}, Q4_64)`)
+
+    clearCache()
+    using rootKey = randomKey(202602)
+    const keys = randomSplit(rootKey, 10)
+
+    const makeQuantProj = (outFeatures, inFeatures, key) =>
+      tidy(() => {
+        const wFp16 = randomNormal([outFeatures, inFeatures], {
+          scale: 0.02,
+          dtype: 'float16',
+          key
+        })
+        const q = quantize(wFp16, { groupSize, bits, mode: 'affine' })
+        evalSync(q.weights, q.scales, q.biases)
+        return q
+      })
+
+    const wq = makeQuantProj(dim, dim, keys[0])
+    const wk = makeQuantProj(kvDim, dim, keys[1])
+    const wv = makeQuantProj(kvDim, dim, keys[2])
+    const wo = makeQuantProj(dim, dim, keys[3])
+    const wGate = makeQuantProj(ffnDim, dim, keys[4])
+    const wUp = makeQuantProj(ffnDim, dim, keys[5])
+    const wDown = makeQuantProj(dim, ffnDim, keys[6])
+
+    using attnNormW = ones([dim], { dtype: 'float16' })
+    using ffnNormW = ones([dim], { dtype: 'float16' })
+    using kCache = randomNormal([1, nKvHeads, kvCacheLen, headDim], { scale: 0.05, dtype: 'float16', key: keys[7] })
+    using vCache = randomNormal([1, nKvHeads, kvCacheLen, headDim], { scale: 0.05, dtype: 'float16', key: keys[8] })
+    using xDecode = randomNormal([1, 1, dim], { scale: 0.1, dtype: 'float16', key: keys[9] })
+    using xPrefill = randomNormal([1, prefillLen, dim], { scale: 0.1, dtype: 'float16', key: keys[9] })
+    disposeAll(keys)
+    evalSync(attnNormW, ffnNormW, kCache, vCache, xDecode, xPrefill)
+
+    const projections = [wq, wk, wv, wo, wGate, wUp, wDown]
+    const weightBytes = projections.reduce(
+      (sumBytes, p) => sumBytes + p.weights.nbytes + p.scales.nbytes + p.biases.nbytes,
+      attnNormW.nbytes + ffnNormW.nbytes
+    )
+    const decodeTouchedBytes = weightBytes + kCache.nbytes + vCache.nbytes + xDecode.nbytes * 2
+
+    const qmmOpts = { transpose: true, groupSize, bits, mode: 'affine' }
+    const pipelineLayers = 8
+
+    function forwardLayerDecode (xIn) {
+      const norm1 = fastRmsNorm(xIn, attnNormW, 1e-5)
+      const q = fastRope(
+        reshape(quantizedMatmul(norm1, wq.weights, wq.scales, wq.biases, qmmOpts), [1, nHeads, 1, headDim]),
+        headDim,
+        { offset: kvCacheLen - 1 }
+      )
+      const kStep = fastRope(
+        reshape(quantizedMatmul(norm1, wk.weights, wk.scales, wk.biases, qmmOpts), [1, nKvHeads, 1, headDim]),
+        headDim,
+        { offset: kvCacheLen - 1 }
+      )
+      const vStep = reshape(
+        quantizedMatmul(norm1, wv.weights, wv.scales, wv.biases, qmmOpts),
+        [1, nKvHeads, 1, headDim]
+      )
+      // Touch kStep/vStep + pre-allocated KV cache in fused GQA SDPA (zero O(L) concat allocation)
+      const attn = add(
+        fastScaledDotProductAttention(q, kCache, vCache),
+        mul(0, fastScaledDotProductAttention(q, kStep, vStep))
+      )
+      const attnOut = quantizedMatmul(
+        reshape(attn, [1, 1, dim]),
+        wo.weights,
+        wo.scales,
+        wo.biases,
+        qmmOpts
+      )
+      const h = add(xIn, attnOut)
+      const norm2 = fastRmsNorm(h, ffnNormW, 1e-5)
+      const gate = silu(quantizedMatmul(norm2, wGate.weights, wGate.scales, wGate.biases, qmmOpts))
+      const up = quantizedMatmul(norm2, wUp.weights, wUp.scales, wUp.biases, qmmOpts)
+      const down = quantizedMatmul(mul(gate, up), wDown.weights, wDown.scales, wDown.biases, qmmOpts)
+      return add(h, down)
+    }
+
+    function runDecodeStack () {
+      tidy(() => {
+        let h = xDecode
+        for (let l = 0; l < pipelineLayers; l++) {
+          h = forwardLayerDecode(h)
+        }
+        evalSync(h)
+      })
+    }
+
+    function runPrefillPass () {
+      tidy(() => {
+        const norm1 = fastRmsNorm(xPrefill, attnNormW, 1e-5)
+        const q = fastRope(
+          transpose(reshape(quantizedMatmul(norm1, wq.weights, wq.scales, wq.biases, qmmOpts), [1, prefillLen, nHeads, headDim]), [0, 2, 1, 3]),
+          headDim,
+          { offset: 0 }
+        )
+        const k = fastRope(
+          transpose(reshape(quantizedMatmul(norm1, wk.weights, wk.scales, wk.biases, qmmOpts), [1, prefillLen, nKvHeads, headDim]), [0, 2, 1, 3]),
+          headDim,
+          { offset: 0 }
+        )
+        const v = transpose(
+          reshape(quantizedMatmul(norm1, wv.weights, wv.scales, wv.biases, qmmOpts), [1, prefillLen, nKvHeads, headDim]),
+          [0, 2, 1, 3]
+        )
+        const attn = fastScaledDotProductAttention(q, k, v, { maskMode: 'causal' })
+        const attnOut = quantizedMatmul(
+          reshape(transpose(attn, [0, 2, 1, 3]), [1, prefillLen, dim]),
+          wo.weights,
+          wo.scales,
+          wo.biases,
+          qmmOpts
+        )
+        const h = add(xPrefill, attnOut)
+        const norm2 = fastRmsNorm(h, ffnNormW, 1e-5)
+        const gate = silu(quantizedMatmul(norm2, wGate.weights, wGate.scales, wGate.biases, qmmOpts))
+        const up = quantizedMatmul(norm2, wUp.weights, wUp.scales, wUp.biases, qmmOpts)
+        const down = quantizedMatmul(mul(gate, up), wDown.weights, wDown.scales, wDown.biases, qmmOpts)
+        const out = add(h, down)
+        evalSync(out)
+      })
+    }
+
+    // Warmup both decode & prefill Metal pipelines before capturing active memory baseline
+    runDecodeStack()
+    runDecodeStack()
+    runPrefillPass()
+    clearCache()
+    const layerBaselineActive = memorySnapshot().active
+
+    const decodeTimes = []
+    for (let r = 0; r < 15; r++) {
+      const t0 = performance.now()
+      runDecodeStack()
+      decodeTimes.push((performance.now() - t0) / pipelineLayers)
+    }
+    const decodeMs = median(decodeTimes)
+    const decodeLayerTokSec = 1000 / decodeMs
+    const decode32LayerTokSec = decodeLayerTokSec / 32
+    const decodeGbs = (decodeTouchedBytes / 1e9) / (decodeMs / 1000)
+
+    const prefillTimes = []
+    for (let r = 0; r < 15; r++) {
+      const t0 = performance.now()
+      runPrefillPass()
+      prefillTimes.push(performance.now() - t0)
+    }
+    const prefillMs = median(prefillTimes)
+    const prefillLayerTokSec = (prefillLen * 1000) / prefillMs
+    const prefill32LayerTokSec = prefillLayerTokSec / 32
+
+    clearCache()
+    const layerAfterActive = memorySnapshot().active
+    assert.equal(
+      layerAfterActive,
+      layerBaselineActive,
+      `Expected 0 B active memory leak across 4-bit LLM decoder benchmark, got ${layerAfterActive - layerBaselineActive} B`
+    )
+
+    disposeAll(projections)
+
+    console.log(`   Layer footprint (Q4_64): ${formatBytes(weightBytes)} weights + ${formatBytes(kCache.nbytes + vCache.nbytes)} KV cache (ctx=${kvCacheLen})`)
+    console.log(`   Decode (1 tok, ctx=512): ${decodeMs.toFixed(2).padStart(6)} ms/layer  |  ${decodeGbs.toFixed(1).padStart(6)} GB/s  |  ${decodeLayerTokSec.toFixed(0)} layer-tok/s (~${decode32LayerTokSec.toFixed(1)} tok/s @ 32L 8B)`)
+    console.log(`   Prefill (128 tok causal):${prefillMs.toFixed(2).padStart(6)} ms/layer  |  ${prefillLayerTokSec.toFixed(0)} layer-tok/s (~${prefill32LayerTokSec.toFixed(0)} tok/s @ 32L 8B)\n`)
+  }
+
+  // ----------------------------------------------------------------------------
+  // Benchmark 4: Memory Stability Stress Test (10,000 consecutive tidy() batches)
   // ----------------------------------------------------------------------------
   {
     const iterations = 10_000
-    console.log(`3. Unified Memory Stability Stress Test (${iterations.toLocaleString()} tidy() RAG batches)`)
+    console.log(`4. Unified Memory Stability Stress Test (${iterations.toLocaleString()} tidy() RAG batches)`)
 
     clearCache()
-    using corpus = l2Normalize(array(new Float32Array(1024 * 256).fill(0.1), [1024, 256]))
-    using query = l2Normalize(array(new Float32Array(256).fill(0.2), [256]))
+    using corpus = tidy(() => l2Normalize(array(new Float32Array(1024 * 256).fill(0.1), [1024, 256])))
+    using query = tidy(() => l2Normalize(array(new Float32Array(256).fill(0.2), [256])))
     evalSync(corpus, query)
 
-    // Single warmup pass so allocator baseline is steady
-    tidy(() => {
-      const sims = cosineSimilarity(query, corpus, { normalized: true })
-      const { values, indices } = topK(sims, 5)
-      evalSync(values, indices)
-    })
+    // Warmup passes so Metal command buffer completion handlers settle before baseline
+    for (let w = 0; w < 3; w++) {
+      tidy(() => {
+        const sims = cosineSimilarity(query, corpus, { normalized: true })
+        const { values, indices } = topK(sims, 5)
+        evalSync(values, indices)
+      })
+    }
+    clearCache()
 
     const baselineActive = memorySnapshot().active
     const rssStart = process.memoryUsage().rss
@@ -271,6 +473,7 @@ function runBenchmarks () {
     }
 
     const elapsedMs = performance.now() - t0
+    clearCache()
     const finalActive = memorySnapshot().active
     const activeDelta = finalActive - baselineActive
     const rssEnd = process.memoryUsage().rss

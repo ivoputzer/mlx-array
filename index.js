@@ -99,3 +99,60 @@ export {
   formatBytes,
   formatMemory
 } from './lib/memory.js'
+export {
+  sigmoid,
+  tanh,
+  erf,
+  relu,
+  silu,
+  gelu,
+  tril,
+  triu,
+  fastRmsNorm,
+  fastLayerNorm,
+  fastRope,
+  fastScaledDotProductAttention
+} from './lib/fast.js'
+export {
+  quantize,
+  dequantize,
+  quantizedMatmul
+} from './lib/quant.js'
+export {
+  randomSeed,
+  randomKey,
+  randomSplit,
+  randomUniform,
+  randomNormal,
+  randomBernoulli,
+  randomRandint,
+  randomCategorical,
+  sampleLogits
+} from './lib/random.js'
+export {
+  rfft,
+  rfftMagnitude,
+  irfft,
+  hannWindow,
+  stftMagnitude
+} from './lib/fft.js'
+export {
+  conv1d,
+  conv2d
+} from './lib/conv.js'
+export {
+  sort,
+  argsort,
+  argpartition,
+  takeAlongAxis,
+  cumsum,
+  repeat,
+  tile,
+  pad,
+  linalgQr,
+  linalgSvd,
+  linalgInv,
+  linalgCholesky,
+  linalgSolve,
+  linalgCross
+} from './lib/linalg.js'

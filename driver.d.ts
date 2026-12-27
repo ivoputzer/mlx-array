@@ -39,6 +39,27 @@ export interface RawSafetensorsResult {
   metadata: Record<string, string>
 }
 
+export interface RawTopPFilterResult {
+  sortedLogits: NativeArrayHandle
+  sortedIndices: NativeArrayHandle
+}
+
+export interface RawComplexPairResult {
+  real: NativeArrayHandle
+  imag: NativeArrayHandle
+}
+
+export interface RawQrResult {
+  q: NativeArrayHandle
+  r: NativeArrayHandle
+}
+
+export interface RawSvdResult {
+  u: NativeArrayHandle
+  s: NativeArrayHandle
+  vt: NativeArrayHandle
+}
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -194,6 +215,205 @@ export interface MLXDriver {
     filePath: string,
     callback: (err: Error | null, result: RawSafetensorsResult | null) => void
   ): void
+
+  sigmoid (a: NativeArrayHandle): NativeArrayHandle
+  tanh (a: NativeArrayHandle): NativeArrayHandle
+  erf (a: NativeArrayHandle): NativeArrayHandle
+  tril (a: NativeArrayHandle, k: number): NativeArrayHandle
+  triu (a: NativeArrayHandle, k: number): NativeArrayHandle
+  fastRmsNorm (
+    x: NativeArrayHandle,
+    weight: NativeArrayHandle | null,
+    eps: number
+  ): NativeArrayHandle
+  fastLayerNorm (
+    x: NativeArrayHandle,
+    weight: NativeArrayHandle | null,
+    bias: NativeArrayHandle | null,
+    eps: number
+  ): NativeArrayHandle
+  fastRope (
+    x: NativeArrayHandle,
+    dims: number,
+    traditional: boolean,
+    base: number | null,
+    scale: number,
+    offset: number | NativeArrayHandle,
+    freqs: NativeArrayHandle | null
+  ): NativeArrayHandle
+  fastScaledDotProductAttention (
+    q: NativeArrayHandle,
+    k: NativeArrayHandle,
+    v: NativeArrayHandle,
+    scale: number,
+    maskMode: '' | 'causal' | 'array',
+    mask: NativeArrayHandle | null
+  ): NativeArrayHandle
+  quantize (
+    w: NativeArrayHandle,
+    groupSize: number,
+    bits: number,
+    mode: string
+  ): NativeArrayHandle[]
+  dequantize (
+    w: NativeArrayHandle,
+    scales: NativeArrayHandle,
+    biases: NativeArrayHandle | null,
+    groupSize: number,
+    bits: number,
+    dtypeCode: number | null,
+    mode: string
+  ): NativeArrayHandle
+  quantizedMatmul (
+    x: NativeArrayHandle,
+    w: NativeArrayHandle,
+    scales: NativeArrayHandle,
+    biases: NativeArrayHandle | null,
+    transpose: boolean,
+    groupSize: number,
+    bits: number,
+    mode: string
+  ): NativeArrayHandle
+
+  randomSeed (seed: bigint | number): void
+  randomKey (seed: bigint | number): NativeArrayHandle
+  randomSplit (key: NativeArrayHandle, num: number): NativeArrayHandle[]
+  randomUniform (
+    shape: Int32Array,
+    low: NativeArrayHandle,
+    high: NativeArrayHandle,
+    dtypeCode: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomNormal (
+    shape: Int32Array,
+    dtypeCode: number,
+    loc: number,
+    scale: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomNormalBroadcast (
+    shape: Int32Array,
+    dtypeCode: number,
+    loc: NativeArrayHandle | null,
+    scale: NativeArrayHandle | null,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomBernoulli (
+    p: NativeArrayHandle,
+    shape: Int32Array,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomRandint (
+    low: NativeArrayHandle,
+    high: NativeArrayHandle,
+    shape: Int32Array,
+    dtypeCode: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomCategorical (
+    logits: NativeArrayHandle,
+    axis: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomCategoricalNumSamples (
+    logits: NativeArrayHandle,
+    axis: number,
+    numSamples: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomCategoricalShape (
+    logits: NativeArrayHandle,
+    axis: number,
+    shape: Int32Array,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomTopKMask (logits: NativeArrayHandle, k: number): NativeArrayHandle
+  randomTopPFilter (logits: NativeArrayHandle, topP: number): RawTopPFilterResult
+  randomTakeSortedTokens (
+    sortedIndices: NativeArrayHandle,
+    sampledIdx: NativeArrayHandle
+  ): NativeArrayHandle
+
+  rfft (a: NativeArrayHandle, n: number, axis: number, normCode: number): RawComplexPairResult
+  rfftMagnitude (
+    a: NativeArrayHandle,
+    n: number,
+    axis: number,
+    normCode: number,
+    power: boolean
+  ): NativeArrayHandle
+  irfft (
+    real: NativeArrayHandle,
+    imag: NativeArrayHandle,
+    n: number,
+    axis: number,
+    normCode: number
+  ): NativeArrayHandle
+  asStrided (
+    a: NativeArrayHandle,
+    shape: Int32Array,
+    strides: Int32Array | BigInt64Array,
+    offset: number
+  ): NativeArrayHandle
+  stftPad (
+    a: NativeArrayHandle,
+    axis: number,
+    padLeft: number,
+    padRight: number,
+    mode: 'reflect' | 'constant' | 'symmetric' | 'edge'
+  ): NativeArrayHandle
+  conv1d (
+    input: NativeArrayHandle,
+    weight: NativeArrayHandle,
+    stride: number,
+    padding: number,
+    dilation: number,
+    groups: number
+  ): NativeArrayHandle
+  conv2d (
+    input: NativeArrayHandle,
+    weight: NativeArrayHandle,
+    strideH: number,
+    strideW: number,
+    padH: number,
+    padW: number,
+    dilH: number,
+    dilW: number,
+    groups: number
+  ): NativeArrayHandle
+
+  sort (a: NativeArrayHandle, axis: number | null): NativeArrayHandle
+  argsort (a: NativeArrayHandle, axis: number | null): NativeArrayHandle
+  argpartition (a: NativeArrayHandle, kth: number, axis: number | null): NativeArrayHandle
+  takeAlongAxis (
+    a: NativeArrayHandle,
+    indices: NativeArrayHandle,
+    axis: number | null
+  ): NativeArrayHandle
+  cumsum (
+    a: NativeArrayHandle,
+    axis: number | null,
+    reverse: boolean,
+    inclusive: boolean,
+    dtypeCode?: number | null
+  ): NativeArrayHandle
+  repeat (a: NativeArrayHandle, repeats: number, axis: number | null): NativeArrayHandle
+  tile (a: NativeArrayHandle, reps: Int32Array): NativeArrayHandle
+  pad (
+    a: NativeArrayHandle,
+    axes: Int32Array,
+    lowPad: Int32Array,
+    highPad: Int32Array,
+    padValue: NativeArrayHandle,
+    mode: 'constant' | 'edge'
+  ): NativeArrayHandle
+  linalgQr (a: NativeArrayHandle): RawQrResult
+  linalgSvd (a: NativeArrayHandle, computeUv: boolean): RawSvdResult | NativeArrayHandle
+  linalgInv (a: NativeArrayHandle): NativeArrayHandle
+  linalgCholesky (a: NativeArrayHandle, upper: boolean): NativeArrayHandle
+  linalgSolve (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  linalgCross (a: NativeArrayHandle, b: NativeArrayHandle, axis: number): NativeArrayHandle
 }
 
 declare const driver: MLXDriver

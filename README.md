@@ -3,8 +3,8 @@
 Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math for **Node.js**, bridging V8 JavaScript and Apple's **MLX** Metal GPU engine via an ultra-thin C Node-API (`N-API v8`) addon.
 
 - **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 22.16.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
-- **Focused AI & media surface**: implements the sharp, high-leverage tensor primitives needed for **Semantic Embeddings & RAG**, **Vision/Audio Media Preparation**, and **Safetensors / NPY Disk I/O**—without a 2,000-method Python clone.
-- **Deterministic Unified Memory lifecycle**: first-class Node 22+ `using` (`[Symbol.dispose]`), `tidy()` and `asyncTidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
+- **Focused AI, LLM & media surface**: implements the high-leverage Apple Silicon primitives needed for **4-Bit Quantized Transformer & LLM Inference** (`fastRmsNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantizedMatmul`, on-GPU `sampleLogits`), **Semantic Embeddings & RAG**, **Vision & Spectral Audio DSP** (`prepareImageTensor`, `rfft`/`irfft`, `stftMagnitude`, `conv1d`/`conv2d`), **Accelerate LAPACK Linear Algebra**, and **Safetensors / NPY Disk I/O**.
+- **Deterministic Unified Memory lifecycle**: first-class Node 22+ `using` (`[Symbol.dispose]`), synchronous `tidy()` and `AsyncLocalStorage`-isolated `asyncTidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
 - **Never crashes the Node process**: lazy Metal device initialization (`import 'mlx-array'` succeeds even on headless/sandboxed CI without a GPU) and thread-local `mlx-c` exception trapping turning every invalid shape, dtype, or path into a typed `MLXError` (`err.code = 'MLX_ERR_*'`).
 
 ---
@@ -75,15 +75,17 @@ Measured via `npm run bench` on an **Apple M4 Pro** (`applegpu_g16s`, 24 GB Unif
 
 | Workload | Implementation | Median Latency | Throughput | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
-| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | Pure V8 `Float32Array` loop | `45.10 ms` | `6.8 GB/s` | `1.0×` |
-| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float32`) | **`3.40 ms`** | **`90.3 GB/s`** (`294 q/s`) | **`13.3×`** |
-| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float16`) | **`2.83 ms`** | `54.3 GB/s` (**`353 q/s`**) | **`15.9×`** |
-| **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float32`) | `3.73 ms` | **`4.60 TFLOPS`** | — |
-| **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float16`) | **`3.34 ms`** | **`5.15 TFLOPS`** | — |
-| **Memory Stability** (`10,000` consecutive `tidy()` RAG batches) | `mlx-array` Metal | `327.9 µs/batch` | **`0 B` active delta** | — |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | Pure V8 `Float32Array` loop | `46.21 ms` | `6.6 GB/s` | `1.0×` |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float32`) | **`3.16 ms`** | **`97.2 GB/s`** (`316 q/s`) | **`14.6×`** |
+| **RAG Retrieval** (`1` query × `100,000` docs, `dim = 768`, `topK = 5`) | `mlx-array` Metal (`float16`) | **`1.82 ms`** | `84.3 GB/s` (**`549 q/s`**) | **`25.4×`** |
+| **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float32`) | `3.86 ms` | **`4.45 TFLOPS`** | — |
+| **Matrix Multiply** (`[2048, 2048] @ [2048, 2048]`) | `mlx-array` Metal (`float16`) | **`3.37 ms`** | **`5.10 TFLOPS`** | — |
+| **4-Bit LLM Decoder Layer — Decode** (`dim = 4096`, GQA `32Q/8KV×128`, SwiGLU `14336`, `Q4_64` `117 MB`, `ctx = 512`) | `mlx-array` Metal (`quantizedMatmul` + `fastRope` + `fastSDPA`) | **`1.59 ms/layer`** | **`78.6 GB/s`** (`629 layer-tok/s`, `~19.7 tok/s` @ 32L 8B) | — |
+| **4-Bit LLM Decoder Layer — Prefill** (`128` tokens causal GQA, `dim = 4096`, `FFN = 14336`, `Q4_64`) | `mlx-array` Metal (`quantizedMatmul` + `fastRope` + causal `fastSDPA`) | **`12.03 ms/layer`** | **`10,644 layer-tok/s`** (`~333 tok/s` @ 32L 8B) | — |
+| **Memory Stability** (`10,000` consecutive `tidy()` RAG batches) | `mlx-array` Metal | `323.3 µs/batch` | **`0 B` active delta** | — |
 
-> **Why does `float16` RAG show `54.3 GB/s` vs. `float32`'s `90.3 GB/s` while running faster?**
-> A `float16` corpus transfers **half the bytes** per query (`153.6 MB` vs. `307.2 MB`), so fixed kernel launch + top-K reduction overhead represents a larger share of the `2.83 ms` runtime—delivering **`353 queries/sec`** vs. **`294 queries/sec`** in `float32` while cutting Unified Memory usage by 50%.
+> **Why does `float16` RAG show `84.3 GB/s` vs. `float32`'s `97.2 GB/s` while running nearly twice as fast?**
+> A `float16` corpus transfers **half the bytes** per query (`153.6 MB` vs. `307.2 MB`), delivering **`549 queries/sec`** vs. **`316 queries/sec`** in `float32` while cutting Unified Memory usage by 50%.
 
 ---
 
@@ -181,6 +183,49 @@ import { loadSafetensors, saveSafetensors, slice } from 'mlx-array'
 }
 ```
 
+### 5. 4-Bit Quantized GQA Attention & On-GPU Nucleus Sampling (`quantizedMatmul` + `fastRope` + `fastScaledDotProductAttention` + `sampleLogits`)
+
+```js
+import {
+  fastRmsNorm,
+  fastRope,
+  fastScaledDotProductAttention,
+  quantizedMatmul,
+  randomKey,
+  sampleLogits,
+  tidy
+} from 'mlx-array'
+
+// Fused 4-bit GQA attention + on-GPU top-k / top-p / min-p token sampling (zero CPU readback until final token ID!)
+using key = randomKey(42n)
+using nextToken = tidy(() => {
+  const h = fastRmsNorm(hiddenStates, attnNormWeight, 1e-5)
+  const q = fastRope(qProj4Bit(h), 128, { offset: cacheOffset }) // [1, 32, L, 128]
+  const k = fastRope(kProj4Bit(h), 128, { offset: cacheOffset }) // [1, 8, L, 128]
+  const v = vProj4Bit(h)                                         // [1, 8, L, 128]
+  const attn = fastScaledDotProductAttention(q, k, v, { maskMode: 'causal' })
+  const logits = quantizedMatmul(outHidden(attn), lmHead.weights, lmHead.scales, lmHead.biases)
+  return sampleLogits(logits, { temperature: 0.7, topK: 50, topP: 0.9, minP: 0.05, key })
+})
+```
+
+### 6. Whisper-Style Audio STFT Spectrogram on Metal GPU (`stftMagnitude`)
+
+```js
+import { stftMagnitude } from 'mlx-array'
+
+// 1 second of 16 kHz mono PCM Float32Array -> centered 400-pt Hann STFT power spectrogram [101, 201]
+using spec = stftMagnitude(pcm16kHzFloat32, {
+  nFft: 400,
+  hopLength: 160,
+  center: true,
+  padMode: 'reflect',
+  power: true
+})
+
+console.log(spec.shape) // [ 101, 201 ]
+```
+
 ---
 
 ## API Overview
@@ -191,10 +236,13 @@ import { loadSafetensors, saveSafetensors, slice } from 'mlx-array'
 | **Lifecycle & Memory** | `tidy`, `asyncTidy`, `keep`, `disposeAll`, `isMLXArray`, `isMetalAvailable`, `deviceInfo`, `memorySnapshot`, `clearCache`, `resetPeakMemory`, `setCacheLimit`, `setMemoryLimit`, `formatBytes`, `formatMemory` |
 | **Creation & Zero-Copy** | `array`, `scalar`, `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`, `createAlignedBuffer`, `createAlignedFloat32Array`, `fromBufferZeroCopy` |
 | **Evaluation & Casting** | `evalSync`, `evalAsync` (supports `{ signal }`), `astype` |
-| **Shape & Indexing** | `reshape`, `flatten`, `squeeze`, `expandDims`, `transpose` (plus `.T`), `broadcastTo`, `contiguous`, `slice`, `take`, `concat`, `stack`, `split` |
-| **Elementwise & Masking** | `add`, `sub`, `mul`, `div`, `pow`, `minimum`, `maximum`, `equal`, `notEqual`, `less`, `lessEqual`, `greater`, `greaterEqual`, `neg`, `abs`, `sqrt`, `rsqrt`, `square`, `exp`, `log`, `sin`, `cos`, `where`, `clip` |
+| **Shape, Structural & Sorting** | `reshape`, `flatten`, `squeeze`, `expandDims`, `transpose` (plus `.T`), `broadcastTo`, `contiguous`, `slice`, `take`, `takeAlongAxis`, `concat`, `stack`, `split`, `repeat`, `tile`, `pad`, `sort`, `argsort`, `argpartition`, `cumsum`, `tril`, `triu` |
+| **Elementwise & Activations** | `add`, `sub`, `mul`, `div`, `pow`, `minimum`, `maximum`, `equal`, `notEqual`, `less`, `lessEqual`, `greater`, `greaterEqual`, `neg`, `abs`, `sqrt`, `rsqrt`, `square`, `exp`, `log`, `sin`, `cos`, `erf`, `tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `where`, `clip` |
 | **Reductions** | `sum`, `mean`, `min`, `max`, `variance` (aliased as `var`), `std`, `norm`, `argmax`, `argmin` |
-| **Linear Algebra & AI** | `matmul`, `dot`, `softmax`, `logSoftmax`, `topK`, `l2Normalize`, `cosineSimilarity`, `meanPool`, `clsPool`, `prepareImageTensor` |
+| **Fused Transformer & Quantization** | `fastRmsNorm`, `fastLayerNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantize`, `dequantize`, `quantizedMatmul` |
+| **PRNG & Token Samplers** | `randomSeed`, `randomKey`, `randomSplit`, `randomUniform`, `randomNormal`, `randomBernoulli`, `randomRandint`, `randomCategorical`, `sampleLogits` |
+| **Embeddings, Vision & Audio DSP** | `matmul`, `dot`, `softmax`, `logSoftmax`, `topK`, `l2Normalize`, `cosineSimilarity`, `meanPool`, `clsPool`, `prepareImageTensor`, `rfft`, `rfftMagnitude`, `irfft`, `hannWindow`, `stftMagnitude`, `conv1d`, `conv2d` |
+| **Matrix Decompositions (`linalg`)** | `linalgQr`, `linalgSvd`, `linalgInv`, `linalgCholesky`, `linalgSolve`, `linalgCross` |
 | **Disk I/O** | `loadSafetensors`, `saveSafetensors`, `loadNpy`, `saveNpy` |
 
 ### Supported `DType`s
