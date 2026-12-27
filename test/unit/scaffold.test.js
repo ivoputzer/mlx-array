@@ -1,0 +1,41 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+
+const pkgUrl = new URL('../../package.json', import.meta.url)
+const pkg = JSON.parse(await readFile(pkgUrl, 'utf8'))
+
+describe('package scaffold invariants', () => {
+  it('enforces zero runtime dependencies and ESM module mode', () => {
+    assert.equal(pkg.name, 'mlx-array')
+    assert.equal(pkg.type, 'module')
+    assert.equal(pkg.license, '0BSD')
+    assert.deepEqual(pkg.dependencies, {})
+  })
+
+  it('targets darwin arm64 and Node >= 22.16.0', () => {
+    assert.deepEqual(pkg.os, ['darwin'])
+    assert.deepEqual(pkg.cpu, ['arm64'])
+    assert.equal(pkg.engines?.node, '>=22.16.0')
+  })
+
+  it('whitelists strictly runtime and type entry files for npm pack', () => {
+    assert.deepEqual(pkg.files, [
+      'index.js',
+      'index.d.ts',
+      'driver.js',
+      'driver.d.ts',
+      'lib/',
+      'mlx.node',
+      'default.metallib'
+    ])
+    assert.deepEqual(pkg.exports['.'], {
+      types: './index.d.ts',
+      default: './index.js'
+    })
+    assert.deepEqual(pkg.exports['./driver'], {
+      types: './driver.d.ts',
+      default: './driver.js'
+    })
+  })
+})

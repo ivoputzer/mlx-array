@@ -1,0 +1,69 @@
+{
+  "name": "mlx-array",
+  "version": "0.1.0-draft.0",
+  "description": "Zero-dependency Apple Silicon tensor and matrix math for Node.js via MLX Metal GPU and N-API v8.",
+  "type": "module",
+  "license": "0BSD",
+  "author": "Ivo von Putzer Reibegg <ivo.putzer@gmail.com> (https://github.com/ivoputzer)",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./driver": {
+      "types": "./driver.d.ts",
+      "default": "./driver.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "driver.js",
+    "driver.d.ts",
+    "lib/",
+    "mlx.node",
+    "default.metallib"
+  ],
+  "keywords": [
+    "mlx",
+    "apple-silicon",
+    "metal",
+    "tensor",
+    "matrix",
+    "embeddings",
+    "rag",
+    "safetensors",
+    "npy",
+    "node-api",
+    "macos-m1",
+    "macos-m2",
+    "macos-m3",
+    "macos-m4",
+    "macos-m5"
+  ],
+  "scripts": {
+    "node:include": "node -pe \"path.join(process.execPath, '..', '..', 'include', 'node')\"",
+    "build:cmake": "cmake -S . -B .build -DCMAKE_BUILD_TYPE=Release -DNODE_INCLUDE_DIR=\"$(npm run -s node:include)\" && cmake --build .build --config Release --parallel",
+    "build": "npm run build:cmake && cp .build/mlx.node ./mlx.node && cp $(find .build -name \"mlx.metallib\" -o -name \"default.metallib\" | head -n 1) ./default.metallib",
+    "setup:lite": "gh release download edge --pattern \"mlx.node\" --pattern \"default.metallib\" --clobber",
+    "lint": "eslint",
+    "test:unit": "node --test \"test/unit/**/*.test.js\"",
+    "test:native": "node --test \"test/native/**/*.test.js\"",
+    "test": "node --test \"test/unit/**/*.test.js\" \"test/native/**/*.test.js\"",
+    "bench": "node test/bench/matmul-cosine.bench.js"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "eslint": "^9.39.4",
+    "neostandard": "^0.13.0"
+  }
+}
