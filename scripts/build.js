@@ -13,6 +13,9 @@ const parsedParallel = Number(process.env.CMAKE_BUILD_PARALLEL_LEVEL)
 const jobs = (Number.isInteger(parsedParallel) && parsedParallel > 0 ? parsedParallel : 0) ||
   (process.env.CI ? 2 : Math.max(1, os.availableParallelism() - 1))
 
+function isSafeLauncherValue (value) {
+  return typeof value === 'string' && value.length > 0 && !/[;\0\r\n]/.test(value)
+}
 const FETCHCONTENT_DEPS = [
   ['FETCHCONTENT_SOURCE_DIR_MLX_C', 'mlx_c-src'],
   ['FETCHCONTENT_SOURCE_DIR_MLX', 'mlx-src'],
@@ -87,7 +90,7 @@ function collectCandidateDepsDirs (env) {
   })
   if (originRemote.status === 0 && originRemote.stdout) {
     const rawOrigin = originRemote.stdout.trim()
-    if (rawOrigin && !/^(?:https?|ssh|git):\/\/|^[^/]+@[^:]+:/.test(rawOrigin)) {
+    if (rawOrigin && !/^(?:https?|ssh|git|file):\/\/|^[^/]+@[^:]+:/.test(rawOrigin)) {
       const originPath = path.resolve(rootDir, rawOrigin)
       const originRoot = path.basename(originPath) === '.git' ? path.dirname(originPath) : originPath
       candidates.add(path.join(originRoot, '.build', '_deps'))
@@ -192,10 +195,10 @@ if (isFreshConfigure || needsReconfigure || cmakeOnly) {
       generatorArgs.push('-G', 'Ninja')
     }
 
-    if (env.CMAKE_C_COMPILER_LAUNCHER) {
+    if (isSafeLauncherValue(env.CMAKE_C_COMPILER_LAUNCHER)) {
       launcherArgs.push(`-DCMAKE_C_COMPILER_LAUNCHER=${env.CMAKE_C_COMPILER_LAUNCHER}`)
     }
-    if (env.CMAKE_CXX_COMPILER_LAUNCHER) {
+    if (isSafeLauncherValue(env.CMAKE_CXX_COMPILER_LAUNCHER)) {
       launcherArgs.push(`-DCMAKE_CXX_COMPILER_LAUNCHER=${env.CMAKE_CXX_COMPILER_LAUNCHER}`)
     }
   }
@@ -233,8 +236,8 @@ if (isFreshConfigure || needsReconfigure || cmakeOnly) {
       ...(spawnSync('ninja', ['--version'], { stdio: 'ignore', env }).status === 0 ? ['-G', 'Ninja'] : []),
       '-DCMAKE_BUILD_TYPE=Release',
       `-DNODE_INCLUDE_DIR=${nodeIncludeDir}`,
-      ...(env.CMAKE_C_COMPILER_LAUNCHER ? [`-DCMAKE_C_COMPILER_LAUNCHER=${env.CMAKE_C_COMPILER_LAUNCHER}`] : []),
-      ...(env.CMAKE_CXX_COMPILER_LAUNCHER ? [`-DCMAKE_CXX_COMPILER_LAUNCHER=${env.CMAKE_CXX_COMPILER_LAUNCHER}`] : []),
+      ...(isSafeLauncherValue(env.CMAKE_C_COMPILER_LAUNCHER) ? [`-DCMAKE_C_COMPILER_LAUNCHER=${env.CMAKE_C_COMPILER_LAUNCHER}`] : []),
+      ...(isSafeLauncherValue(env.CMAKE_CXX_COMPILER_LAUNCHER) ? [`-DCMAKE_CXX_COMPILER_LAUNCHER=${env.CMAKE_CXX_COMPILER_LAUNCHER}`] : []),
       ...resolveCachedFetchContentArgs(env)
     ]
     execFileSync('cmake', retryArgs, { cwd: rootDir, stdio: 'inherit', env })

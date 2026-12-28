@@ -1,4 +1,7 @@
 #include "bridge.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static bool ExtractByteLimitArg(napi_env env, napi_callback_info info, size_t *out_bytes) {
   size_t argc = 1;
@@ -767,6 +770,9 @@ static napi_value Export_Reshape(napi_env env, napi_callback_info info) {
   const int *shape = NULL;
   size_t shape_len = 0;
   if (!ExtractRawInt32Array(env, args[1], &shape, &shape_len)) return NULL;
+  if (shape_len > (size_t)MLX_MAX_NDIM) {
+    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "reshape rank exceeds maximum supported rank (64)");
+  }
 
   int dummy = 0;
   mlx_array out = mlx_array_new();
@@ -1705,6 +1711,15 @@ static napi_value Export_AllocateAlignedBuffer(napi_env env, napi_callback_info 
   size_t requested_bytes = 0;
   if (!ExtractByteLimitArg(env, info, &requested_bytes)) return NULL;
 
+  if (requested_bytes > (SIZE_MAX - (APPLE_SILICON_PAGE_SIZE - 1u)) ||
+      requested_bytes > MLX_MAX_HOST_BUFFER_BYTES) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "Requested aligned buffer byteLength exceeds maximum host allocation limit (4 GiB)"
+    );
+  }
+
   size_t aligned_bytes = requested_bytes > 0
     ? ((requested_bytes + APPLE_SILICON_PAGE_SIZE - 1u) / APPLE_SILICON_PAGE_SIZE) * APPLE_SILICON_PAGE_SIZE
     : 0;
@@ -1820,6 +1835,9 @@ static napi_value Export_FromBufferZeroCopy(napi_env env, napi_callback_info inf
   if (!ExtractDtypeArg(env, args[2], &dtype)) return NULL;
 
   size_t itemsize = mlx_dtype_size(dtype);
+  if (itemsize > 0 && length > SIZE_MAX / itemsize) {
+    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "TypedArray byte size overflows size_t");
+  }
   size_t nbytes = length * itemsize;
   void *raw_ptr = (data != NULL && length > 0) ? (void *)((char *)data + byte_offset) : NULL;
 
@@ -1876,19 +1894,212 @@ static napi_value Export_FromBufferZeroCopy(napi_env env, napi_callback_info inf
 // 10. MILESTONE 7 EXPORTS: NATIVE DISK I/O (.SAFETENSORS & .NPY)
 // ============================================================================
 
-static char *ExtractUTF8String(napi_env env, napi_value val) {
-  napi_valuetype type;
-  if (napi_typeof(env, val, &type) != napi_ok || type != napi_string) {
-    return NULL;
+static bool PreflightSaveTargetNotDir(const char *path, char *err, size_t err_len) {
+  struct stat st;
+  if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+    snprintf(err, err_len, "Cannot write tensor data to directory path: %s", path);
+    return false;
   }
-  size_t len = 0;
-  if (napi_get_value_string_utf8(env, val, NULL, 0, &len) != napi_ok) {
-    return NULL;
+  return true;
+}
+
+static bool PreflightNpyFile(const char *path, size_t *out_data_bytes, char *err, size_t err_len) {
+  *out_data_bytes = 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    snprintf(err, err_len, "Failed to open .npy file: %s", path);
+    return false;
   }
-  char *buf = (char *)malloc(len + 1);
-  if (buf == NULL) return NULL;
-  napi_get_value_string_utf8(env, val, buf, len + 1, &len);
-  return buf;
+
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    snprintf(err, err_len, "Target .npy path is not a regular file");
+    return false;
+  }
+  if (st.st_size < 10) {
+    close(fd);
+    snprintf(err, err_len, "Truncated or empty .npy file");
+    return false;
+  }
+
+  uint8_t hdr[12] = { 0 };
+  ssize_t nread = pread(fd, hdr, sizeof(hdr), 0);
+  if (nread < 10 || memcmp(hdr, "\x93NUMPY", 6) != 0) {
+    close(fd);
+    snprintf(err, err_len, "Invalid .npy magic header");
+    return false;
+  }
+
+  uint8_t major = hdr[6];
+  uint8_t minor = hdr[7];
+  if ((major != 1 && major != 2) || minor != 0) {
+    close(fd);
+    snprintf(err, err_len, "Unsupported .npy format version %u.%u", (unsigned)major, (unsigned)minor);
+    return false;
+  }
+
+  size_t hdr_offset = (major == 1) ? 10u : 12u;
+  if ((uint64_t)st.st_size < (uint64_t)hdr_offset || (major == 2 && nread < 12)) {
+    close(fd);
+    snprintf(err, err_len, "Truncated .npy version header");
+    return false;
+  }
+
+  uint32_t hdr_len = (major == 1)
+    ? ((uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8))
+    : ((uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) | ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24));
+
+  // Prevent huge v2 header-length heap allocations and truncated header reads
+  if (hdr_len < 36u ||
+      hdr_len > (16u * 1024u * 1024u) ||
+      (uint64_t)hdr_offset + (uint64_t)hdr_len > (uint64_t)st.st_size) {
+    close(fd);
+    snprintf(err, err_len, "Malformed or truncated .npy header length (%u)", (unsigned)hdr_len);
+    return false;
+  }
+
+  char *hbuf = (char *)malloc((size_t)hdr_len + 1u);
+  if (hbuf == NULL) {
+    close(fd);
+    snprintf(err, err_len, "Out of memory reading .npy header");
+    return false;
+  }
+
+  ssize_t hread = pread(fd, hbuf, (size_t)hdr_len, (off_t)hdr_offset);
+  close(fd);
+
+  if (hread != (ssize_t)hdr_len || memchr(hbuf, '\0', (size_t)hdr_len) != NULL) {
+    free(hbuf);
+    snprintf(err, err_len, "Corrupt .npy dictionary header");
+    return false;
+  }
+  hbuf[hdr_len] = '\0';
+
+  const char *open_p = strrchr(hbuf, '(');
+  const char *close_p = strrchr(hbuf, ')');
+  bool header_valid =
+    strstr(hbuf, "'descr'") != NULL &&
+    strstr(hbuf, "'fortran_order'") != NULL &&
+    strstr(hbuf, "'shape'") != NULL &&
+    open_p != NULL &&
+    close_p != NULL &&
+    open_p < close_p;
+  free(hbuf);
+
+  if (!header_valid) {
+    snprintf(err, err_len, "Malformed .npy dictionary descriptor");
+    return false;
+  }
+
+  *out_data_bytes = (size_t)((uint64_t)st.st_size - ((uint64_t)hdr_offset + (uint64_t)hdr_len));
+  return true;
+}
+
+static bool PreflightSafetensorsFile(const char *path, size_t *out_data_bytes, char *err, size_t err_len) {
+  *out_data_bytes = 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    snprintf(err, err_len, "Failed to open .safetensors file: %s", path);
+    return false;
+  }
+
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    snprintf(err, err_len, "Target .safetensors path is not a regular file");
+    return false;
+  }
+  if (st.st_size < 10) {
+    close(fd);
+    snprintf(err, err_len, "Truncated or empty .safetensors file");
+    return false;
+  }
+
+  uint8_t len_buf[8] = { 0 };
+  ssize_t nread = pread(fd, len_buf, sizeof(len_buf), 0);
+  close(fd);
+  if (nread != 8) {
+    snprintf(err, err_len, "Failed to read .safetensors header length");
+    return false;
+  }
+
+  uint64_t json_len =
+    (uint64_t)len_buf[0] |
+    ((uint64_t)len_buf[1] << 8) |
+    ((uint64_t)len_buf[2] << 16) |
+    ((uint64_t)len_buf[3] << 24) |
+    ((uint64_t)len_buf[4] << 32) |
+    ((uint64_t)len_buf[5] << 40) |
+    ((uint64_t)len_buf[6] << 48) |
+    ((uint64_t)len_buf[7] << 56);
+
+  if (json_len < 2ULL ||
+      json_len >= 100000000ULL ||
+      json_len > (uint64_t)st.st_size - 8ULL) {
+    snprintf(err, err_len, "Invalid or truncated .safetensors JSON header length");
+    return false;
+  }
+
+  *out_data_bytes = (size_t)((uint64_t)st.st_size - (8ULL + json_len));
+  return true;
+}
+
+static bool ValidateLoadedArraySafety(
+  mlx_array arr,
+  size_t max_file_data_bytes,
+  char *err,
+  size_t err_len
+) {
+  if (arr.ctx == NULL) {
+    snprintf(err, err_len, "Loaded tensor handle is null");
+    return false;
+  }
+
+  mlx_dtype dt = mlx_array_dtype(arr);
+  if (dt == MLX_FLOAT64) {
+    snprintf(err, err_len, "Unsupported float64 tensor in file; Apple Silicon Metal does not support float64");
+    return false;
+  }
+  if (!IsSupportedMLXArrayDtype(dt)) {
+    snprintf(err, err_len, "Unsupported tensor dtype (code %d) in file", (int)dt);
+    return false;
+  }
+
+  size_t ndim = mlx_array_ndim(arr);
+  if (ndim > (size_t)MLX_MAX_NDIM) {
+    snprintf(err, err_len, "Loaded tensor rank (%zu) exceeds maximum supported rank (%d)", ndim, MLX_MAX_NDIM);
+    return false;
+  }
+
+  const int *shape = mlx_array_shape(arr);
+  size_t itemsize = mlx_dtype_size(dt);
+  size_t max_elems = itemsize > 0 ? (SIZE_MAX / itemsize) : SIZE_MAX;
+  size_t prod = 1;
+  for (size_t d = 0; d < ndim; d++) {
+    if (shape[d] < 0) {
+      snprintf(err, err_len, "Negative dimension (%d) in loaded tensor shape", shape[d]);
+      return false;
+    }
+    if (shape[d] > 0 && prod > max_elems / (size_t)shape[d]) {
+      snprintf(err, err_len, "Loaded tensor byte size overflows size_t");
+      return false;
+    }
+    prod *= (size_t)shape[d];
+  }
+
+  size_t required_bytes = prod * itemsize;
+  if (required_bytes > max_file_data_bytes) {
+    snprintf(
+      err,
+      err_len,
+      "Loaded tensor requires %zu bytes, exceeding file payload (%zu bytes)",
+      required_bytes,
+      max_file_data_bytes
+    );
+    return false;
+  }
+  return true;
 }
 
 typedef struct {
@@ -1907,6 +2118,10 @@ static void Execute_NpyIO(napi_env env, void *data) {
   w->err[0] = '\0';
 
   if (w->is_save) {
+    if (!PreflightSaveTargetNotDir(w->path, w->err, sizeof(w->err))) {
+      w->ok = false;
+      return;
+    }
     int es = EvalSingleSafe(w->arr, w->err, sizeof(w->err));
     if (es != 0) {
       w->ok = false;
@@ -1927,6 +2142,11 @@ static void Execute_NpyIO(napi_env env, void *data) {
     }
     w->ok = true;
   } else {
+    size_t data_bytes = 0;
+    if (!PreflightNpyFile(w->path, &data_bytes, w->err, sizeof(w->err))) {
+      w->ok = false;
+      return;
+    }
     ResetMLXError();
     pthread_mutex_lock(&g_eval_mutex);
     int ls = mlx_load(&w->arr, w->path, g_cpu_stream);
@@ -1941,6 +2161,12 @@ static void Execute_NpyIO(napi_env env, void *data) {
         mlx_array_free(w->arr);
         w->arr.ctx = NULL;
       }
+      w->ok = false;
+      return;
+    }
+    if (!ValidateLoadedArraySafety(w->arr, data_bytes, w->err, sizeof(w->err))) {
+      mlx_array_free(w->arr);
+      w->arr.ctx = NULL;
       w->ok = false;
       return;
     }
@@ -2008,10 +2234,9 @@ static napi_value Export_SaveNpy(napi_env env, napi_callback_info info) {
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveNpy requires a callback function");
   }
 
-  char *path = ExtractUTF8String(env, args[0]);
-  if (path == NULL || path[0] == '\0') {
-    free(path);
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveNpy requires a non-empty file path");
+  char *path = NULL;
+  if (!ExtractUTF8HeapNoNul(env, args[0], false, true, &path, "saveNpy requires a non-empty file path")) {
+    return NULL;
   }
 
   mlx_array contig = mlx_array_new();
@@ -2063,10 +2288,9 @@ static napi_value Export_LoadNpy(napi_env env, napi_callback_info info) {
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadNpy requires a callback function");
   }
 
-  char *path = ExtractUTF8String(env, args[0]);
-  if (path == NULL || path[0] == '\0') {
-    free(path);
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadNpy requires a non-empty file path");
+  char *path = NULL;
+  if (!ExtractUTF8HeapNoNul(env, args[0], false, true, &path, "loadNpy requires a non-empty file path")) {
+    return NULL;
   }
 
   NpyIOWork *w = (NpyIOWork *)calloc(1, sizeof(NpyIOWork));
@@ -2114,6 +2338,10 @@ static void Execute_SafetensorsIO(napi_env env, void *data) {
   w->err[0] = '\0';
 
   if (w->is_save) {
+    if (!PreflightSaveTargetNotDir(w->path, w->err, sizeof(w->err))) {
+      w->ok = false;
+      return;
+    }
     int es = EvalVectorSafe(w->eval_vec, w->err, sizeof(w->err));
     if (es != 0) {
       w->ok = false;
@@ -2134,6 +2362,11 @@ static void Execute_SafetensorsIO(napi_env env, void *data) {
     }
     w->ok = true;
   } else {
+    size_t data_bytes = 0;
+    if (!PreflightSafetensorsFile(w->path, &data_bytes, w->err, sizeof(w->err))) {
+      w->ok = false;
+      return;
+    }
     w->tensors_map = mlx_map_string_to_array_new();
     w->meta_map = mlx_map_string_to_string_new();
     ResetMLXError();
@@ -2150,7 +2383,7 @@ static void Execute_SafetensorsIO(napi_env env, void *data) {
       return;
     }
 
-    // Materialize every loaded tensor off-thread so ParallelFileReader closes its fd immediately!
+    // Validate every loaded tensor's dtype, rank & byte bounds, then materialize off-thread so fd closes immediately!
     mlx_vector_array vec = mlx_vector_array_new();
     mlx_map_string_to_array_iterator it = mlx_map_string_to_array_iterator_new(w->tensors_map);
     while (true) {
@@ -2163,6 +2396,14 @@ static void Execute_SafetensorsIO(napi_env env, void *data) {
         mlx_map_string_to_array_iterator_free(it);
         mlx_vector_array_free(vec);
         snprintf(w->err, sizeof(w->err), "Failed iterating loaded safetensors map");
+        ResetMLXError();
+        w->ok = false;
+        return;
+      }
+      if (!ValidateLoadedArraySafety(val, data_bytes, w->err, sizeof(w->err))) {
+        mlx_array_free(val);
+        mlx_map_string_to_array_iterator_free(it);
+        mlx_vector_array_free(vec);
         ResetMLXError();
         w->ok = false;
         return;
@@ -2214,7 +2455,14 @@ static void Complete_SafetensorsIO(napi_env env, napi_status status, void *data)
         }
         napi_value wrapped = WrapMLXArray(env, val);
         if (wrapped != NULL) {
-          napi_set_named_property(env, tensors_obj, key, wrapped);
+          // Use [[DefineOwnProperty]] (napi_define_properties) so untrusted keys like "__proto__"
+          // never invoke Object.prototype.__proto__ setter or drop the wrapped handle!
+          if (!DefineOwnPropertyValue(env, tensors_obj, key, wrapped)) {
+            ArrayResource *leaked = NULL;
+            if (napi_get_value_external(env, wrapped, (void **)&leaked) == napi_ok && leaked != NULL) {
+              DestroyArrayResource(env, leaked);
+            }
+          }
         }
       }
       mlx_map_string_to_array_iterator_free(t_it);
@@ -2225,7 +2473,7 @@ static void Complete_SafetensorsIO(napi_env env, napi_status status, void *data)
         const char *val = NULL;
         int step = mlx_map_string_to_string_iterator_next(&key, &val, m_it);
         if (step != 0) break;
-        SetObjectString(env, meta_obj, key, val);
+        DefineOwnPropertyString(env, meta_obj, key, val);
       }
       mlx_map_string_to_string_iterator_free(m_it);
 
@@ -2280,10 +2528,9 @@ static napi_value Export_SaveSafetensors(napi_env env, napi_callback_info info) 
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveSafetensors requires at least one tensor and matching key/value arrays");
   }
 
-  char *path = ExtractUTF8String(env, args[0]);
-  if (path == NULL || path[0] == '\0') {
-    free(path);
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "saveSafetensors requires a non-empty file path");
+  char *path = NULL;
+  if (!ExtractUTF8HeapNoNul(env, args[0], false, true, &path, "saveSafetensors requires a non-empty file path")) {
+    return NULL;
   }
 
   mlx_map_string_to_array tensors_map = mlx_map_string_to_array_new();
@@ -2291,18 +2538,27 @@ static napi_value Export_SaveSafetensors(napi_env env, napi_callback_info info) 
   mlx_vector_array eval_vec = mlx_vector_array_new();
 
   for (uint32_t i = 0; i < num_tensors; i++) {
-    napi_value k_val, h_val;
-    napi_get_element(env, args[1], i, &k_val);
-    napi_get_element(env, args[2], i, &h_val);
+    napi_value k_val = NULL, h_val = NULL;
+    if (napi_get_element(env, args[1], i, &k_val) != napi_ok ||
+        napi_get_element(env, args[2], i, &h_val) != napi_ok) {
+      free(path);
+      mlx_map_string_to_array_free(tensors_map);
+      mlx_map_string_to_string_free(meta_map);
+      mlx_vector_array_free(eval_vec);
+      return NULL;
+    }
 
-    char *k_str = ExtractUTF8String(env, k_val);
+    char *k_str = NULL;
+    if (!ExtractUTF8HeapNoNul(env, k_val, false, true, &k_str, "Tensor key must be a non-empty string")) {
+      free(path);
+      mlx_map_string_to_array_free(tensors_map);
+      mlx_map_string_to_string_free(meta_map);
+      mlx_vector_array_free(eval_vec);
+      return NULL;
+    }
+
     mlx_array arr;
-    if (k_str == NULL || k_str[0] == '\0' || !ExtractMLXArray(env, h_val, &arr)) {
-      if (k_str != NULL && k_str[0] == '\0') {
-        ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Tensor key cannot be empty");
-      } else if (k_str == NULL) {
-        ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Tensor key must be a string");
-      }
+    if (!ExtractMLXArray(env, h_val, &arr)) {
       free(k_str);
       free(path);
       mlx_map_string_to_array_free(tensors_map);
@@ -2332,20 +2588,27 @@ static napi_value Export_SaveSafetensors(napi_env env, napi_callback_info info) 
   }
 
   for (uint32_t i = 0; i < num_mkeys; i++) {
-    napi_value mk_val, mv_val;
-    napi_get_element(env, args[3], i, &mk_val);
-    napi_get_element(env, args[4], i, &mv_val);
+    napi_value mk_val = NULL, mv_val = NULL;
+    if (napi_get_element(env, args[3], i, &mk_val) != napi_ok ||
+        napi_get_element(env, args[4], i, &mv_val) != napi_ok) {
+      free(path);
+      mlx_map_string_to_array_free(tensors_map);
+      mlx_map_string_to_string_free(meta_map);
+      mlx_vector_array_free(eval_vec);
+      return NULL;
+    }
 
-    char *mk_str = ExtractUTF8String(env, mk_val);
-    char *mv_str = ExtractUTF8String(env, mv_val);
-    if (mk_str == NULL || mv_str == NULL) {
+    char *mk_str = NULL;
+    char *mv_str = NULL;
+    if (!ExtractUTF8HeapNoNul(env, mk_val, false, false, &mk_str, "Safetensors metadata keys and values must be strings") ||
+        !ExtractUTF8HeapNoNul(env, mv_val, false, false, &mv_str, "Safetensors metadata keys and values must be strings")) {
       free(mk_str);
       free(mv_str);
       free(path);
       mlx_map_string_to_array_free(tensors_map);
       mlx_map_string_to_string_free(meta_map);
       mlx_vector_array_free(eval_vec);
-      return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Safetensors metadata keys and values must be strings");
+      return NULL;
     }
     mlx_map_string_to_string_insert(meta_map, mk_str, mv_str);
     free(mk_str);
@@ -2397,10 +2660,9 @@ static napi_value Export_LoadSafetensors(napi_env env, napi_callback_info info) 
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadSafetensors requires a callback function");
   }
 
-  char *path = ExtractUTF8String(env, args[0]);
-  if (path == NULL || path[0] == '\0') {
-    free(path);
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "loadSafetensors requires a non-empty file path");
+  char *path = NULL;
+  if (!ExtractUTF8HeapNoNul(env, args[0], false, true, &path, "loadSafetensors requires a non-empty file path")) {
+    return NULL;
   }
 
   SafetensorsIOWork *w = (SafetensorsIOWork *)calloc(1, sizeof(SafetensorsIOWork));

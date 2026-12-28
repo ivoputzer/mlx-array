@@ -11,13 +11,15 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build-test-release:
     runs-on: macos-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npm' || '' }}
 
     env:
@@ -150,7 +152,9 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.gate.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
-          TAG="v${{ steps.gate.outputs.version }}"
+          TAG="v${RELEASE_VERSION}"
           TARBALL=$(npm pack)
-          gh release create "$TAG" "$TARBALL" ./mlx.node ./default.metallib --title "$TAG" --latest --generate-notes --target "${{ github.sha }}"
+          gh release create "$TAG" "$TARBALL" ./mlx.node ./default.metallib --title "$TAG" --latest --generate-notes --target "$TARGET_SHA"

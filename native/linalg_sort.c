@@ -373,32 +373,11 @@ static napi_value Export_Einsum(napi_env env, napi_callback_info info) {
   if (!GetArgs(env, info, 2, args)) return NULL;
   if (!EnsureMetalReady(env)) return NULL;
 
-  napi_valuetype sub_type;
-  if (napi_typeof(env, args[0], &sub_type) != napi_ok || sub_type != napi_string) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "einsum subscripts must be a string");
-  }
-
-  size_t sub_len = 0;
-  if (napi_get_value_string_utf8(env, args[0], NULL, 0, &sub_len) != napi_ok || sub_len == 0) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "einsum subscripts must be a non-empty string");
-  }
-
-  char stack_sub[256];
   char *heap_sub = NULL;
-  char *sub_ptr = stack_sub;
-  if (sub_len + 1 > sizeof(stack_sub)) {
-    heap_sub = (char *)malloc(sub_len + 1);
-    if (heap_sub == NULL) {
-      return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory reading einsum subscripts");
-    }
-    sub_ptr = heap_sub;
+  if (!ExtractUTF8HeapNoNul(env, args[0], false, true, &heap_sub, "einsum subscripts must be a non-empty string")) {
+    return NULL;
   }
-
-  size_t copied = 0;
-  if (napi_get_value_string_utf8(env, args[0], sub_ptr, sub_len + 1, &copied) != napi_ok) {
-    if (heap_sub != NULL) free(heap_sub);
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to read einsum subscripts string");
-  }
+  const char *sub_ptr = heap_sub;
 
   mlx_vector_array vec = { NULL };
   uint32_t op_len = 0;
@@ -460,6 +439,10 @@ static napi_value Export_Repeat(napi_env env, napi_callback_info info) {
   int status = 0;
 
   if (ax_type == napi_null || ax_type == napi_undefined) {
+    size_t flat_size = mlx_array_size(a);
+    if (repeats > 0 && flat_size > (size_t)INT_MAX / (size_t)repeats) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "repeat output dimension overflows int32");
+    }
     pthread_mutex_lock(&g_eval_mutex);
     ResetMLXError();
     status = mlx_repeat(&out, a, (int)repeats, g_gpu_stream);
@@ -468,6 +451,14 @@ static napi_value Export_Repeat(napi_env env, napi_callback_info info) {
     int32_t axis = 0;
     if (napi_get_value_int32(env, args[2], &axis) != napi_ok) {
       return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "repeat axis must be an integer or null");
+    }
+    size_t ndim = mlx_array_ndim(a);
+    int norm_axis = axis < 0 ? (int)axis + (int)ndim : (int)axis;
+    if (ndim > 0 && norm_axis >= 0 && (size_t)norm_axis < ndim) {
+      int64_t out_dim = (int64_t)mlx_array_dim(a, norm_axis) * (int64_t)repeats;
+      if (out_dim > (int64_t)INT_MAX) {
+        return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "repeat output dimension overflows int32");
+      }
     }
     pthread_mutex_lock(&g_eval_mutex);
     ResetMLXError();
@@ -496,9 +487,31 @@ static napi_value Export_Tile(napi_env env, napi_callback_info info) {
   if (reps_len == 0) {
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "tile reps must be non-empty");
   }
+  if (reps_len > (size_t)MLX_MAX_NDIM) {
+    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "tile rank exceeds maximum supported rank (64)");
+  }
   for (size_t i = 0; i < reps_len; i++) {
     if (reps[i] < 0) {
       return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "tile repetition counts must be non-negative");
+    }
+  }
+  {
+    size_t src_ndim = mlx_array_ndim(a);
+    const int *src_shape = mlx_array_shape(a);
+    size_t out_rank = src_ndim > reps_len ? src_ndim : reps_len;
+    size_t max_elems = SIZE_MAX / 8u;
+    size_t prod = 1;
+    for (size_t i = 0; i < out_rank; i++) {
+      int64_t dim = (i < src_ndim) ? (int64_t)src_shape[src_ndim - 1 - i] : 1LL;
+      int64_t rep = (i < reps_len) ? (int64_t)reps[reps_len - 1 - i] : 1LL;
+      int64_t out_dim = dim * rep;
+      if (out_dim > (int64_t)INT_MAX) {
+        return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "tile output dimension overflows int32");
+      }
+      if (out_dim > 0 && prod > max_elems / (size_t)out_dim) {
+        return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "tile output byte size overflows size_t");
+      }
+      prod *= (size_t)out_dim;
     }
   }
 
@@ -536,23 +549,34 @@ static napi_value Export_Pad(napi_env env, napi_callback_info info) {
   if (axes_len != low_len || axes_len != high_len) {
     return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "pad axes, lowPad, and highPad lengths must match");
   }
+  size_t src_ndim = mlx_array_ndim(a);
   for (size_t i = 0; i < axes_len; i++) {
     if (low_pads[i] < 0 || high_pads[i] < 0) {
       return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "pad widths must be non-negative integers");
+    }
+    int ax = axes[i] < 0 ? axes[i] + (int)src_ndim : axes[i];
+    if (src_ndim > 0 && ax >= 0 && (size_t)ax < src_ndim) {
+      int64_t padded_dim = (int64_t)mlx_array_dim(a, ax) + (int64_t)low_pads[i] + (int64_t)high_pads[i];
+      if (padded_dim > (int64_t)INT_MAX) {
+        return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "pad output dimension overflows int32");
+      }
     }
   }
 
   if (!ExtractMLXArray(env, args[4], &pad_val)) return NULL;
 
-  napi_valuetype mode_type;
-  if (napi_typeof(env, args[5], &mode_type) != napi_ok || mode_type != napi_string) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "pad mode must be a string (\"constant\" or \"edge\")");
-  }
-
   char mode_buf[32] = { 0 };
-  size_t mode_len = 0;
-  if (napi_get_value_string_utf8(env, args[5], mode_buf, sizeof(mode_buf), &mode_len) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to read pad mode string");
+  if (!ExtractUTF8FixedNoNul(
+    env,
+    args[5],
+    false,
+    NULL,
+    true,
+    mode_buf,
+    sizeof(mode_buf),
+    "pad mode must be a string (\"constant\" or \"edge\")"
+  )) {
+    return NULL;
   }
 
   const char *safe_mode = NULL;

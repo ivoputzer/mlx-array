@@ -97,7 +97,7 @@ bool EnsureMetalReady(napi_env env) {
 }
 
 bool DestroyArrayResource(napi_env env, ArrayResource *res) {
-  if (res != NULL && res->alive) {
+  if (res != NULL && res->magic == ARRAY_RESOURCE_MAGIC && res->alive) {
     if (res->arr.ctx != NULL) {
       mlx_array_free(res->arr);
       res->arr.ctx = NULL;
@@ -188,8 +188,8 @@ bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value 
   return true;
 }
 
-static bool IsSupportedDtypeCode(int32_t code, mlx_dtype *out_dtype) {
-  switch (code) {
+bool IsSupportedMLXArrayDtype(mlx_dtype dt) {
+  switch (dt) {
     case MLX_BOOL:
     case MLX_UINT8:
     case MLX_UINT16:
@@ -201,11 +201,18 @@ static bool IsSupportedDtypeCode(int32_t code, mlx_dtype *out_dtype) {
     case MLX_FLOAT16:
     case MLX_FLOAT32:
     case MLX_BFLOAT16:
-      *out_dtype = (mlx_dtype)code;
       return true;
     default:
       return false;
   }
+}
+
+static bool IsSupportedDtypeCode(int32_t code, mlx_dtype *out_dtype) {
+  if (!IsSupportedMLXArrayDtype((mlx_dtype)code)) {
+    return false;
+  }
+  *out_dtype = (mlx_dtype)code;
+  return true;
 }
 
 bool ExtractDtypeArg(napi_env env, napi_value val, mlx_dtype *out_dtype) {
@@ -235,20 +242,22 @@ bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr, int *o
     ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape must be passed as an Int32Array");
     return false;
   }
-  if (len > (size_t)INT_MAX) {
-    ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape rank exceeds INT_MAX");
+  if (len > (size_t)MLX_MAX_NDIM) {
+    ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape rank exceeds maximum supported rank (64)");
     return false;
   }
 
   const int *dims = len > 0 ? (const int *)((const char *)data + byte_offset) : NULL;
   size_t prod = 1;
+  // Cap element product at SIZE_MAX / 8 (max itemsize = 8 bytes) so element_count * itemsize never overflows size_t
+  const size_t max_elements = SIZE_MAX / 8u;
   for (size_t i = 0; i < len; i++) {
     if (dims[i] < 0) {
       ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape dimensions must be non-negative");
       return false;
     }
-    if (dims[i] > 0 && prod > SIZE_MAX / (size_t)dims[i]) {
-      ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape element count overflows size_t");
+    if (dims[i] > 0 && prod > max_elements / (size_t)dims[i]) {
+      ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape byte size overflows size_t");
       return false;
     }
     prod *= (size_t)dims[i];
@@ -315,8 +324,11 @@ bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array 
 
   mlx_vector_array vec = mlx_vector_array_new();
   for (uint32_t i = 0; i < len; i++) {
-    napi_value elem;
-    napi_get_element(env, js_arr, i, &elem);
+    napi_value elem = NULL;
+    if (napi_get_element(env, js_arr, i, &elem) != napi_ok) {
+      mlx_vector_array_free(vec);
+      return false;
+    }
     mlx_array arr;
     if (!ExtractMLXArray(env, elem, &arr)) {
       mlx_vector_array_free(vec);
@@ -402,4 +414,151 @@ void SetObjectString(napi_env env, napi_value obj, const char *key, const char *
   napi_value v;
   napi_create_string_utf8(env, val ? val : "", NAPI_AUTO_LENGTH, &v);
   napi_set_named_property(env, obj, key, v);
+}
+
+bool DefineOwnPropertyValue(napi_env env, napi_value obj, const char *key, napi_value val) {
+  if (key == NULL || val == NULL) return false;
+  napi_property_descriptor desc = {
+    key,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    val,
+    (napi_property_attributes)(napi_writable | napi_enumerable | napi_configurable),
+    NULL
+  };
+  return napi_define_properties(env, obj, 1, &desc) == napi_ok;
+}
+
+bool DefineOwnPropertyString(napi_env env, napi_value obj, const char *key, const char *val) {
+  if (key == NULL) return false;
+  napi_value str_val = NULL;
+  if (napi_create_string_utf8(env, val ? val : "", NAPI_AUTO_LENGTH, &str_val) != napi_ok) {
+    return false;
+  }
+  return DefineOwnPropertyValue(env, obj, key, str_val);
+}
+
+bool ExtractUTF8FixedNoNul(
+  napi_env env,
+  napi_value val,
+  bool allow_null_default,
+  const char *default_str,
+  bool require_non_empty,
+  char *buf,
+  size_t buf_size,
+  const char *err_msg
+) {
+  if (buf == NULL || buf_size == 0) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Invalid string buffer");
+    return false;
+  }
+  napi_valuetype t;
+  if (napi_typeof(env, val, &t) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Invalid string argument");
+    return false;
+  }
+  if (allow_null_default && (t == napi_null || t == napi_undefined)) {
+    const char *def = default_str != NULL ? default_str : "";
+    size_t def_len = strlen(def);
+    if (def_len >= buf_size) {
+      ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Default string exceeds buffer");
+      return false;
+    }
+    memcpy(buf, def, def_len + 1);
+    return true;
+  }
+  if (t != napi_string) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Expected a string argument");
+    return false;
+  }
+
+  size_t str_len = 0;
+  if (napi_get_value_string_utf8(env, val, NULL, 0, &str_len) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Failed to inspect UTF-8 string length");
+    return false;
+  }
+  if ((require_non_empty && str_len == 0) || str_len >= buf_size) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Invalid string length");
+    return false;
+  }
+
+  size_t copied = 0;
+  if (napi_get_value_string_utf8(env, val, buf, buf_size, &copied) != napi_ok || copied != str_len) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Failed to read UTF-8 string");
+    return false;
+  }
+  buf[copied] = '\0';
+  if (memchr(buf, '\0', copied) != NULL) {
+    buf[0] = '\0';
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "String argument must not contain embedded NUL bytes");
+    return false;
+  }
+  return true;
+}
+
+bool ExtractUTF8HeapNoNul(
+  napi_env env,
+  napi_value val,
+  bool allow_null_empty,
+  bool require_non_empty,
+  char **out_str,
+  const char *err_msg
+) {
+  *out_str = NULL;
+  napi_valuetype t;
+  if (napi_typeof(env, val, &t) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Invalid string argument");
+    return false;
+  }
+  if (allow_null_empty && (t == napi_null || t == napi_undefined)) {
+    char *empty = (char *)malloc(1);
+    if (empty == NULL) {
+      ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating string");
+      return false;
+    }
+    empty[0] = '\0';
+    *out_str = empty;
+    return true;
+  }
+  if (t != napi_string) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Expected a string argument");
+    return false;
+  }
+
+  size_t str_len = 0;
+  if (napi_get_value_string_utf8(env, val, NULL, 0, &str_len) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Failed to inspect UTF-8 string length");
+    return false;
+  }
+  if (require_non_empty && str_len == 0) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "String argument must be non-empty");
+    return false;
+  }
+  if (str_len == SIZE_MAX) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "String length overflows size_t");
+    return false;
+  }
+
+  char *buf = (char *)malloc(str_len + 1);
+  if (buf == NULL) {
+    ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating string");
+    return false;
+  }
+
+  size_t copied = 0;
+  if (napi_get_value_string_utf8(env, val, buf, str_len + 1, &copied) != napi_ok || copied != str_len) {
+    free(buf);
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg ? err_msg : "Failed to read UTF-8 string");
+    return false;
+  }
+  buf[copied] = '\0';
+  if (memchr(buf, '\0', copied) != NULL) {
+    free(buf);
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "String argument must not contain embedded NUL bytes");
+    return false;
+  }
+  *out_str = buf;
+  return true;
 }
