@@ -53,8 +53,57 @@ import {
   memorySnapshot,
   deviceInfo,
   isMetalAvailable,
+  sigmoid,
+  tanh,
+  erf,
+  relu,
+  silu,
+  gelu,
+  tril,
+  triu,
+  fastRmsNorm,
+  fastLayerNorm,
+  fastRope,
+  fastScaledDotProductAttention,
+  quantize,
+  dequantize,
+  quantizedMatmul,
+  randomSeed,
+  randomKey,
+  randomSplit,
+  randomUniform,
+  randomNormal,
+  randomBernoulli,
+  randomRandint,
+  randomCategorical,
+  sampleLogits,
+  rfft,
+  rfftMagnitude,
+  irfft,
+  hannWindow,
+  stftMagnitude,
+  conv1d,
+  conv2d,
+  sort,
+  argsort,
+  argpartition,
+  takeAlongAxis,
+  cumsum,
+  repeat,
+  tile,
+  pad,
+  linalgQr,
+  linalgSvd,
+  linalgInv,
+  linalgCholesky,
+  linalgSolve,
+  linalgCross,
   type DTypeName,
   type TopKResult,
+  type QuantizedResult,
+  type ComplexSpectrumPair,
+  type QrResult,
+  type SvdResult,
   type MemorySnapshot,
   type DeviceInfo
 } from '../../index.js'
@@ -181,6 +230,106 @@ async function verifyTypes (): Promise<void> {
 
   const err = new MLXError(ERR_CODES.SHAPE_MISMATCH, 'bad shape')
   void err.code
+
+  // v0.2: Activations, Fused Transformer Kernels & Quantization
+  using act1: MLXArray = silu(gelu(relu(sigmoid(tanh(erf(a)))), { approximate: 'tanh' }))
+  using act2: MLXArray = gelu(0.5, true)
+  using triL: MLXArray = tril(eye(4), -1)
+  using triU: MLXArray = triu(eye(4), { k: 1 })
+  using rms1: MLXArray = fastRmsNorm(a, ones([3]), 1e-5)
+  using rms2: MLXArray = fastRmsNorm(a, null, { eps: 1e-6 })
+  using ln1: MLXArray = fastLayerNorm(a, ones([3]), zeros([3]), 1e-5)
+  using q4d: MLXArray = zeros([1, 8, 16, 64], 'float16')
+  using k4d: MLXArray = zeros([1, 2, 16, 64], 'float16')
+  using v4d: MLXArray = zeros([1, 2, 16, 64], 'float16')
+  using roped: MLXArray = fastRope(q4d, 64, { traditional: false, base: 10000, scale: 1.0, offset: 0 })
+  using sdpaOut: MLXArray = fastScaledDotProductAttention(roped, k4d, v4d, { maskMode: 'causal' })
+  const qRes: QuantizedResult = quantize(zeros([32, 64], 'float16'), { groupSize: 64, bits: 4, mode: 'affine' })
+  using dq1: MLXArray = dequantize(qRes.weights, qRes.scales, qRes.biases, { groupSize: 64, bits: 4, dtype: 'float16' })
+  using dq2: MLXArray = dequantize(qRes.weights, qRes.scales, { biases: qRes.biases, groupSize: 64, bits: 4 })
+  using qmm1: MLXArray = quantizedMatmul(zeros([2, 64], 'float16'), qRes.weights, qRes.scales, qRes.biases, { transpose: true })
+  using qmm2: MLXArray = quantizedMatmul(zeros([2, 64], 'float16'), qRes.weights, qRes.scales, { biases: qRes.biases })
+  void act1
+  void act2
+  void triL
+  void triU
+  void rms1
+  void rms2
+  void ln1
+  void sdpaOut
+  void dq1
+  void dq2
+  void qmm1
+  void qmm2
+
+  // v0.2: Deterministic PRNG & On-GPU Samplers
+  randomSeed(42)
+  randomSeed(42n)
+  using key0: MLXArray = randomKey(1234n)
+  const [k1, k2]: MLXArray[] = randomSplit(key0, 2)
+  using ru: MLXArray = randomUniform([2, 4], { low: -1, high: 1, dtype: 'float32', key: k1 })
+  using rn: MLXArray = randomNormal([2, 4], { loc: 0, scale: 1, dtype: 'float16', key: k2 })
+  using rb: MLXArray = randomBernoulli(0.25, { shape: [4, 4], key: k1 })
+  using ri: MLXArray = randomRandint(0, 100, [8], { dtype: 'int32', key: k2 })
+  using rc: MLXArray = randomCategorical(a, { axis: -1, numSamples: 2, key: k1 })
+  using sampled: MLXArray = sampleLogits(a, { temperature: 0.7, topK: 2, topP: 0.9, minP: 0.05, key: k2 })
+  void ru
+  void rn
+  void rb
+  void ri
+  void rc
+  void sampled
+
+  // v0.2: Audio / DSP FFT, STFT & Convolutions
+  const spec: ComplexSpectrumPair = rfft(zeros([256]), { n: 256, axis: -1, norm: 'ortho' })
+  using mag: MLXArray = rfftMagnitude(zeros([256]), { power: true })
+  using wave1: MLXArray = irfft(spec, { n: 256, norm: 'ortho' })
+  using wave2: MLXArray = irfft(spec.real, spec.imag, { n: 256, norm: 'ortho' })
+  using win: MLXArray = hannWindow(400, { periodic: true, dtype: 'float32' })
+  using stft: MLXArray = stftMagnitude(new Float32Array(16000), { nFft: 400, hopLength: 160, center: true, power: true })
+  using c1dOut: MLXArray = conv1d(zeros([1, 100, 16]), zeros([32, 3, 16]), { stride: 1, padding: 1, layout: 'NLC' })
+  using c2dOut: MLXArray = conv2d(zeros([1, 32, 32, 3]), zeros([16, 3, 3, 3]), { stride: [2, 2], padding: [1, 1], layout: 'NHWC' })
+  void mag
+  void wave1
+  void wave2
+  void win
+  void stft
+  void c1dOut
+  void c2dOut
+
+  // v0.2: Sorting, Structural Ops & Linear Algebra Decompositions
+  using sorted: MLXArray = sort(a, { axis: -1 })
+  using sIdx: MLXArray = argsort(a, -1)
+  using pIdx: MLXArray = argpartition(a, 1, { axis: -1 })
+  using gatheredAxis: MLXArray = takeAlongAxis(a, sIdx, { axis: -1 })
+  using csum: MLXArray = cumsum(a, { axis: -1, reverse: false, inclusive: true })
+  using rep: MLXArray = repeat(a, 2, { axis: 0 })
+  using tiled: MLXArray = tile(a, [2, 1])
+  using padded: MLXArray = pad(a, [[1, 1], [0, 2]], { mode: 'constant', value: 0 })
+  const qr: QrResult = linalgQr(eye(4))
+  const svdFull: SvdResult = linalgSvd(eye(4))
+  using svdVals: MLXArray = linalgSvd(eye(4), { computeUv: false })
+  using invA: MLXArray = linalgInv(eye(4))
+  using cholA: MLXArray = linalgCholesky(eye(4), { upper: false })
+  using solvedX: MLXArray = linalgSolve(eye(4), ones([4, 1]))
+  using crossed: MLXArray = linalgCross(ones([2, 3]), zeros([2, 3]), { axis: -1 })
+  qr.q.dispose()
+  qr.r.dispose()
+  svdFull.u.dispose()
+  svdFull.s.dispose()
+  svdFull.vt.dispose()
+  void sorted
+  void pIdx
+  void gatheredAxis
+  void csum
+  void rep
+  void tiled
+  void padded
+  void svdVals
+  void invA
+  void cholA
+  void solvedX
+  void crossed
 
   // @ts-expect-error float64 is intentionally rejected at compile-time
   zeros([2, 2], { dtype: 'float64' })

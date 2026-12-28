@@ -607,3 +607,454 @@ export declare function setMemoryLimit (bytes: number): number
 export declare function formatBytes (bytes: number): string
 /** Formats a `MemorySnapshot` into a multi-line human-readable telemetry summary. */
 export declare function formatMemory (snapshot?: Partial<MemorySnapshot>): string
+
+// ============================================================================
+// v0.2: ACTIVATIONS, FUSED TRANSFORMER KERNELS & AFFINE QUANTIZATION
+// ============================================================================
+
+export type GeluApproximation = 'none' | 'tanh'
+
+export interface GeluOptions {
+  /** Approximation mode (`'none'` / `false` for exact `erf` GELU; `'tanh'` / `true` for fast `tanh` GELU). */
+  approximate?: GeluApproximation | boolean
+}
+
+export interface DiagonalOffsetOptions {
+  /** Diagonal offset (`0` = main diagonal, `> 0` = above main, `< 0` = below main). */
+  k?: number
+}
+
+export interface NormEpsOptions {
+  /** Numerical stability floor added inside reciprocal square root (`1e-5` default). */
+  eps?: number
+}
+
+export interface FastRopeOptions {
+  /** Interleaved adjacent pair rotation (`true`, Llama/GPT-J) vs half-rotated (`false`, GPT-NeoX/Qwen). Defaults to `false`. */
+  traditional?: boolean
+  /** Geometric frequency base (`10000` default). Omit or pass `undefined` when providing custom `freqs`. */
+  base?: number | null
+  /** Position scaling factor (`1.0` default). */
+  scale?: number
+  /** Integer token position offset or dynamic integer `MLXArray` offset (scalar or `[Batch]`). Defaults to `0`. */
+  offset?: number | MLXArray
+  /** Optional custom 1D inverse frequency tensor of shape `[dims / 2]`. */
+  freqs?: MLXArray | null
+}
+
+export type SdpaMaskMode = '' | 'causal' | 'array'
+
+export interface FastSdpaOptions {
+  /** Query-key dot-product scale factor (defaults to `1 / Math.sqrt(headDim)`). */
+  scale?: number
+  /** Masking mode: `''` (unmasked), `'causal'` (autoregressive lower-triangular), or `'array'` (explicit `mask`). */
+  maskMode?: SdpaMaskMode
+  /** Optional boolean/additive attention mask `MLXArray` (broadcastable to `[B, H_q, L_q, L_k]`) or `'causal'`. */
+  mask?: MLXArray | 'causal' | null
+}
+
+export type QuantizationMode = 'affine' | 'mxfp4' | 'mxfp8' | 'nvfp4'
+export type FloatingDTypeName = 'float16' | 'bfloat16' | 'float32'
+export type IntegerDTypeName = 'int8' | 'int16' | 'int32' | 'int64' | 'uint8' | 'uint16' | 'uint32'
+
+export interface QuantizeOptions {
+  /** Quantization block size along the last axis (`64` default for `'affine'`; `32`/`64`/`128` supported). */
+  groupSize?: number
+  /** Bits per quantized weight (`4` default for `'affine'`; `1 | 2 | 3 | 4 | 5 | 6 | 8` supported). */
+  bits?: number
+  /** Quantization scheme (`'affine'` default, or `'mxfp4'` / `'mxfp8'` / `'nvfp4'`). */
+  mode?: QuantizationMode
+}
+
+export interface QuantizedResult {
+  /** Bit-packed `uint32` weight matrix. */
+  weights: MLXArray
+  /** Per-group scale factors. */
+  scales: MLXArray
+  /** Per-group affine zero-point biases (`MLXArray` for `'affine'`, `null` for non-affine modes). */
+  biases: MLXArray | null
+}
+
+export interface DequantizeOptions extends QuantizeOptions {
+  /** Target floating-point dtype (`'float16'` default). */
+  dtype?: FloatingDTypeName | null
+  /** Optional biases tensor when using 3-argument `dequantize(weights, scales, options)` form. */
+  biases?: MLXArray | null
+}
+
+export interface QuantizedMatmulOptions extends QuantizeOptions {
+  /** Whether quantized weights are stored transposed `[Out, In_packed]` (`true` default). */
+  transpose?: boolean
+  /** Optional biases tensor when using 4-argument `quantizedMatmul(x, weights, scales, options)` form. */
+  biases?: MLXArray | null
+}
+
+/** Elementwise logistic sigmoid `1 / (1 + exp(-x))`. */
+export declare function sigmoid (x: TensorOrScalar): MLXArray
+/** Elementwise hyperbolic tangent `tanh(x)`. */
+export declare function tanh (x: TensorOrScalar): MLXArray
+/** Elementwise Gauss error function `erf(x)`. */
+export declare function erf (x: TensorOrScalar): MLXArray
+/** Elementwise Rectified Linear Unit `max(x, 0)`. */
+export declare function relu (x: TensorOrScalar): MLXArray
+/** Elementwise SiLU / Swish activation `x * sigmoid(x)`. */
+export declare function silu (x: TensorOrScalar): MLXArray
+/** Elementwise Gaussian Error Linear Unit (exact `erf` default, or `{ approximate: 'tanh' }` / `true`). */
+export declare function gelu (
+  x: TensorOrScalar,
+  options?: GeluOptions | GeluApproximation | boolean | null
+): MLXArray
+/** Zeroes elements above the `k`-th diagonal of a 2D+ tensor (`k = 0` default). */
+export declare function tril (x: MLXArray, k?: number | DiagonalOffsetOptions): MLXArray
+/** Zeroes elements below the `k`-th diagonal of a 2D+ tensor (`k = 0` default). */
+export declare function triu (x: MLXArray, k?: number | DiagonalOffsetOptions): MLXArray
+
+/** Fused Metal Root Mean Square Layer Normalization over the last dimension (`weight` may be `null`). */
+export declare function fastRmsNorm (
+  x: MLXArray,
+  weight?: MLXArray | NormEpsOptions | null,
+  eps?: number | NormEpsOptions
+): MLXArray
+
+/** Fused Metal Layer Normalization over the last dimension (`weight` and `bias` may be `null`). */
+export declare function fastLayerNorm (
+  x: MLXArray,
+  weight?: MLXArray | null,
+  bias?: MLXArray | null,
+  eps?: number | NormEpsOptions
+): MLXArray
+
+/** Fused Metal Rotary Position Embedding (RoPE) over `[Batch, Heads, SeqLen, HeadDim]` or 3D+ tensors. */
+export declare function fastRope (x: MLXArray, dims: number, options?: FastRopeOptions): MLXArray
+
+/**
+ * Fused Metal Scaled Dot-Product Attention (SDPA) supporting Multi-Head and Grouped-Query Attention (GQA),
+ * causal masking (`{ maskMode: 'causal' }`), and boolean/additive attention masks (`[B, H, L, D]`).
+ */
+export declare function fastScaledDotProductAttention (
+  q: MLXArray,
+  k: MLXArray,
+  v: MLXArray,
+  options?: FastSdpaOptions
+): MLXArray
+
+/** Quantizes a floating-point 2D+ weight matrix into packed `uint32` weights, `scales`, and `biases`. */
+export declare function quantize (w: MLXArray, options?: QuantizeOptions): QuantizedResult
+
+/** Dequantizes bit-packed `uint32` `weights`, `scales`, and optional `biases` back to floating-point. */
+export declare function dequantize (
+  weights: MLXArray,
+  scales: MLXArray,
+  biasesOrOptions?: MLXArray | DequantizeOptions | null,
+  options?: DequantizeOptions
+): MLXArray
+
+/** Fused Metal matrix multiplication `x @ dequantize(weights)^T` without materializing full FP16 weights in RAM. */
+export declare function quantizedMatmul (
+  x: MLXArray,
+  weights: MLXArray,
+  scales: MLXArray,
+  biasesOrOptions?: MLXArray | QuantizedMatmulOptions | null,
+  options?: QuantizedMatmulOptions
+): MLXArray
+
+// ============================================================================
+// v0.2: DETERMINISTIC GPU PRNG & ON-GPU LLM TOKEN SAMPLERS
+// ============================================================================
+
+export interface RandomKeyOption {
+  /** Optional explicit PRNG key (`uint32` `MLXArray` of shape `[2]`) for stateless deterministic generation. */
+  key?: MLXArray | null
+}
+
+export interface RandomUniformOptions extends RandomKeyOption {
+  low?: number | MLXArray
+  high?: number | MLXArray
+  dtype?: FloatingDTypeName
+}
+
+export interface RandomNormalOptions extends RandomKeyOption {
+  loc?: number | MLXArray
+  scale?: number | MLXArray
+  dtype?: FloatingDTypeName
+}
+
+export interface RandomBernoulliOptions extends RandomKeyOption {
+  shape?: readonly number[] | Int32Array | null
+}
+
+export interface RandomRandintOptions extends RandomKeyOption {
+  dtype?: IntegerDTypeName
+}
+
+export interface RandomCategoricalOptions extends RandomKeyOption {
+  axis?: number
+  numSamples?: number | null
+  shape?: readonly number[] | Int32Array | null
+}
+
+export interface SampleLogitsOptions extends RandomKeyOption {
+  /** Softmax temperature (`>= 0`; `0` takes the deterministic greedy `argmax` fast-path). Defaults to `1.0`. */
+  temperature?: number
+  /** Keep only the `topK` highest-logit tokens (`0` = disabled). Defaults to `0`. */
+  topK?: number
+  /** Nucleus sampling cumulative probability threshold in `(0, 1]` (`1.0` = disabled). Defaults to `1.0`. */
+  topP?: number
+  /** Minimum relative probability floor `minP * maxProb` in `[0, 1]` (`0.0` = disabled). Defaults to `0.0`. */
+  minP?: number
+}
+
+/** Seeds MLX's default global GPU PRNG state from a non-negative integer or `uint64` `BigInt`. */
+export declare function randomSeed (seed: number | bigint): void
+/** Creates a stateless 2-element `uint32` Threefry PRNG key (`shape = [2]`) from `seed`. */
+export declare function randomKey (seed: number | bigint): MLXArray
+/** Splits a `[2]` `uint32` PRNG `key` into `num` (default `2`) independent `[2]` `uint32` subkeys. */
+export declare function randomSplit (key: MLXArray, num?: number): MLXArray[]
+/** Samples uniform floating-point values over `[low, high)` on Metal GPU. */
+export declare function randomUniform (
+  shape?: readonly number[] | Int32Array,
+  options?: RandomUniformOptions
+): MLXArray
+/** Samples Gaussian normal values `N(loc, scale^2)` on Metal GPU. */
+export declare function randomNormal (
+  shape?: readonly number[] | Int32Array,
+  options?: RandomNormalOptions
+): MLXArray
+/** Samples boolean Bernoulli trials with success probability `p` (default `0.5`). */
+export declare function randomBernoulli (
+  p?: number | MLXArray,
+  options?: RandomBernoulliOptions
+): MLXArray
+/** Samples uniform integers in `[low, high)` of `shape` and integer `dtype` (`'int32'` default). */
+export declare function randomRandint (
+  low: number | bigint | MLXArray,
+  high: number | bigint | MLXArray,
+  shape?: readonly number[] | Int32Array,
+  options?: RandomRandintOptions
+): MLXArray
+/** Samples categorical indices (`uint32`) from unnormalized `logits` along `axis` (default `-1`). */
+export declare function randomCategorical (
+  logits: MLXArray,
+  options?: RandomCategoricalOptions
+): MLXArray
+/**
+ * Composed 100% on-GPU LLM token sampler (`temperature`, `topK`, `minP`, `topP` nucleus, greedy `temperature: 0`),
+ * returning `uint32` vocabulary token IDs with zero intermediate leaks or CPU readback.
+ */
+export declare function sampleLogits (logits: MLXArray, options?: SampleLogitsOptions): MLXArray
+
+// ============================================================================
+// v0.2: SPECTRAL AUDIO / DSP (FFT, STFT) & 1D/2D CONVOLUTIONS
+// ============================================================================
+
+export type FftNormMode = 'backward' | 'ortho' | 'forward'
+export type StftPadMode = 'reflect' | 'constant' | 'symmetric' | 'edge'
+
+export interface RfftOptions {
+  /** Transform length along `axis` (truncates or zero-pads input when specified). */
+  n?: number | null
+  /** Axis along which to compute the 1D real FFT (defaults to `-1`). */
+  axis?: number
+  /** Normalization mode (`'backward'` default, `'ortho'`, or `'forward'`). */
+  norm?: FftNormMode
+}
+
+export interface RfftMagnitudeOptions extends RfftOptions {
+  /** Return power spectrum `real^2 + imag^2` (`true`) instead of magnitude `sqrt(real^2 + imag^2)` (`false`, default). */
+  power?: boolean
+}
+
+export interface ComplexSpectrumPair {
+  /** Real part (`float32` `MLXArray`). */
+  real: MLXArray
+  /** Imaginary part (`float32` `MLXArray`). */
+  imag: MLXArray
+}
+
+export interface HannWindowOptions extends DTypeOptions {
+  /** Generate a periodic DFT/STFT window (`true`, default) vs symmetric filter-design window (`false`). */
+  periodic?: boolean
+}
+
+export interface StftMagnitudeOptions {
+  /** FFT size (`400` default — 25 ms @ 16 kHz Whisper standard; produces `Math.floor(nFft / 2) + 1` frequency bins). */
+  nFft?: number
+  /** Frame hop stride in samples (`160` default — 10 ms @ 16 kHz). */
+  hopLength?: number
+  /** Window length (`<= nFft`, defaults to `nFft`). */
+  winLength?: number
+  /** Custom 1D window tensor of length `winLength` (defaults to periodic `hannWindow(winLength)`). */
+  window?: MLXArray | null
+  /** Center frames by padding `Math.floor(nFft / 2)` on both ends (`false` default, `true`, or explicit `StftPadMode`). */
+  center?: boolean | StftPadMode
+  /** Signal padding mode when `center` is enabled (`'reflect'` default). */
+  padMode?: StftPadMode
+  /** FFT normalization mode (`'backward'` default). */
+  norm?: FftNormMode
+  /** Return power spectrogram (`true`) instead of magnitude spectrogram (`false`, default). */
+  power?: boolean
+}
+
+export type Conv1dLayout = 'NLC' | 'NCL'
+export type Conv1dWeightLayout = 'OKI' | 'OIK'
+export type Conv2dLayout = 'NHWC' | 'NCHW'
+export type Conv2dWeightLayout = 'OHWI' | 'OIHW'
+
+export interface Conv1dOptions {
+  stride?: number | readonly [number] | Int32Array
+  padding?: number | readonly [number] | Int32Array
+  dilation?: number | readonly [number] | Int32Array
+  groups?: number
+  bias?: MLXArray | null
+  /** Input/output tensor layout: MLX-native `'NLC'` (`[N, L, C]`, default) or PyTorch-style `'NCL'` (`[N, C, L]`). */
+  layout?: Conv1dLayout
+  /** Weight tensor layout: MLX-native `'OKI'` (`[C_out, K, C_in/groups]`, default) or `'OIK'` (`[C_out, C_in/groups, K]`). */
+  weightLayout?: Conv1dWeightLayout
+}
+
+export interface Conv2dOptions {
+  stride?: number | readonly [number, number] | Int32Array
+  padding?: number | readonly [number, number] | Int32Array
+  dilation?: number | readonly [number, number] | Int32Array
+  groups?: number
+  bias?: MLXArray | null
+  /** Input/output tensor layout: MLX-native `'NHWC'` (`[N, H, W, C]`, default) or `'NCHW'` (`[N, C, H, W]`). */
+  layout?: Conv2dLayout
+  /** Weight tensor layout: MLX-native `'OHWI'` (`[C_out, Kh, Kw, C_in/groups]`, default) or `'OIHW'`. */
+  weightLayout?: Conv2dWeightLayout
+}
+
+/** 1D real-to-complex discrete Fourier transform returning `{ real, imag }` (`float32` `MLXArray`s, zero `complex64` exposure). */
+export declare function rfft (a: MLXArray, options?: RfftOptions): ComplexSpectrumPair
+/** Fused 1D real FFT magnitude (`|X[k]|`) or power (`|X[k]|^2`) spectrum in `float32`. */
+export declare function rfftMagnitude (a: MLXArray, options?: RfftMagnitudeOptions): MLXArray
+/** Inverse 1D real FFT from `{ real, imag }` or `(real, imag)` back to real `float32` time-domain samples. */
+export declare function irfft (
+  realOrPair: ComplexSpectrumPair | MLXArray,
+  imagOrOptions?: MLXArray | RfftOptions,
+  options?: RfftOptions
+): MLXArray
+/** Generates a 1D Hann window tensor `0.5 - 0.5 * cos(2 * pi * n / denom)` on Metal GPU. */
+export declare function hannWindow (length: number, options?: HannWindowOptions): MLXArray
+/**
+ * Short-Time Fourier Transform (STFT) magnitude / power spectrogram on Metal GPU using zero-copy strided framing,
+ * supporting 1D `[numSamples]` (`Float32Array` or `MLXArray`) and batched 2D `[batch, numSamples]` audio waveforms.
+ */
+export declare function stftMagnitude (
+  pcm: MLXArray | Float32Array,
+  options?: StftMagnitudeOptions
+): MLXArray
+
+/** 1D convolution over 3D audio/sequence tensors (`'NLC'` or `'NCL'`, with optional `groups` and `bias`). */
+export declare function conv1d (
+  input: MLXArray,
+  weight: MLXArray,
+  options?: Conv1dOptions
+): MLXArray
+/** 2D spatial convolution over 4D image/feature tensors (`'NHWC'` or `'NCHW'`, with optional `groups` and `bias`). */
+export declare function conv2d (
+  input: MLXArray,
+  weight: MLXArray,
+  options?: Conv2dOptions
+): MLXArray
+
+// ============================================================================
+// v0.2: SORTING, STRUCTURAL INDEXING/PADDING & LINEAR ALGEBRA DECOMPOSITIONS
+// ============================================================================
+
+export interface CumsumOptions extends AxisOption {
+  /** Accumulate in reverse order (`false` default). */
+  reverse?: boolean
+  /** Include current element in running sum (`true` default; `false` = exclusive prefix sum). */
+  inclusive?: boolean
+  /** Optional output accumulator dtype. */
+  dtype?: DTypeName | null
+}
+
+export type PadMode = 'constant' | 'edge'
+export type PadWidthSpec =
+  | number
+  | readonly [number, number]
+  | Int32Array
+  | ReadonlyArray<readonly [number, number] | Int32Array>
+
+export interface PadOptions {
+  /** Padding mode (`'constant'` default or `'edge'` boundary replication). */
+  mode?: PadMode
+  /** Constant fill value when `mode === 'constant'` (`0` default). */
+  value?: TensorOrScalar
+}
+
+export interface QrResult {
+  /** Orthonormal/orthogonal factor `Q`. */
+  q: MLXArray
+  /** Upper-triangular factor `R`. */
+  r: MLXArray
+}
+
+export interface SvdResult {
+  /** Left singular vectors `U`. */
+  u: MLXArray
+  /** Singular values `S` (1D or batched `[..., min(M, N)]`, descending). */
+  s: MLXArray
+  /** Transposed right singular vectors `V^T`. */
+  vt: MLXArray
+}
+
+export interface LinalgSvdOptions {
+  /** Compute full `U`, `S`, `V^T` factors (`true`, default) or singular values `S` only (`false`). */
+  computeUv?: boolean
+}
+
+export interface LinalgCholeskyOptions {
+  /** Return upper-triangular `U` (`U^T U = A`) instead of lower-triangular `L` (`L L^T = A`, default `false`). */
+  upper?: boolean
+}
+
+/** Sorts elements in ascending order along `axis` (`-1` default, or `null` to sort flattened tensor). */
+export declare function sort (a: MLXArray, options?: AxisOption | number | null): MLXArray
+/** Returns `uint32` indices that sort `a` in ascending order along `axis` (`-1` default, or `null` for flat). */
+export declare function argsort (a: MLXArray, options?: AxisOption | number | null): MLXArray
+/** Partitions `a` around the `kth` element in `O(N)` time, returning `uint32` partition indices along `axis` (`-1` default). */
+export declare function argpartition (
+  a: MLXArray,
+  kth: number,
+  options?: AxisOption | number | null
+): MLXArray
+/** Gathers values along `axis` (`-1` default, or `null`) using rank-matching integer `indices`. */
+export declare function takeAlongAxis (
+  a: MLXArray,
+  indices: MLXArray | ArrayBufferView | readonly unknown[],
+  options?: AxisOption | number | null
+): MLXArray
+/** Cumulative prefix sum along `axis` (`null` default = flattened, or integer axis; supports `reverse` and `inclusive`). */
+export declare function cumsum (a: MLXArray, options?: CumsumOptions | number | null): MLXArray
+/** Repeats each element `repeats` times along `axis` (`null` default = flattened, or integer axis). */
+export declare function repeat (
+  a: MLXArray,
+  repeats: number,
+  options?: AxisOption | number | null
+): MLXArray
+/** Tiles `a` according to `reps` repetition counts per axis. */
+export declare function tile (a: MLXArray, reps: number | readonly number[] | Int32Array): MLXArray
+/** Pads `a` with symmetric `number`, `[before, after]`, or per-axis `[[before, after], ...]` widths (`'constant'` or `'edge'`). */
+export declare function pad (a: MLXArray, padWidth: PadWidthSpec, options?: PadOptions): MLXArray
+
+/** QR factorization `A = Q @ R` (auto-routed via Unified Memory Accelerate LAPACK stream). */
+export declare function linalgQr (a: MLXArray): QrResult
+/** Singular Value Decomposition `A = U @ diag(S) @ V^T` (or singular values `S` only when `computeUv: false`). */
+export declare function linalgSvd (a: MLXArray, options?: { computeUv?: true }): SvdResult
+export declare function linalgSvd (a: MLXArray, options: { computeUv: false }): MLXArray
+export declare function linalgSvd (a: MLXArray, options?: LinalgSvdOptions): SvdResult | MLXArray
+/** Matrix inverse `A^-1` for square `[..., N, N]` matrices. */
+export declare function linalgInv (a: MLXArray): MLXArray
+/** Cholesky factorization of symmetric positive-definite `[..., N, N]` matrices (`L @ L^T = A` or `U^T @ U = A`). */
+export declare function linalgCholesky (a: MLXArray, options?: LinalgCholeskyOptions): MLXArray
+/** Solves linear system `A @ X = B` for square `[..., N, N]` matrix `a` and RHS `b`. */
+export declare function linalgSolve (a: MLXArray, b: MLXArray): MLXArray
+/** 3D vector cross product `a x b` along `axis` (`-1` default, dimension size `3`) on Metal GPU. */
+export declare function linalgCross (
+  a: MLXArray,
+  b: MLXArray,
+  options?: AxisOption | number
+): MLXArray

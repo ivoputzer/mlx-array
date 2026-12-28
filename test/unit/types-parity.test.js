@@ -10,8 +10,29 @@ const driverDts = await readFile(new URL('../../driver.d.ts', import.meta.url), 
 describe('TypeScript .d.ts export parity with runtime modules', () => {
   it('declares every runtime export of index.js in index.d.ts', () => {
     const runtimeExports = Object.keys(mx).sort()
-    assert.ok(runtimeExports.length >= 66, `Expected >= 66 public exports, found ${runtimeExports.length}`)
-    assert.ok(runtimeExports.includes('asyncTidy'), 'Expected asyncTidy to be exported from index.js')
+    assert.ok(runtimeExports.length >= 111, `Expected >= 111 public exports, found ${runtimeExports.length}`)
+    for (const expected of [
+      'asyncTidy',
+      'fastRmsNorm',
+      'fastLayerNorm',
+      'fastRope',
+      'fastScaledDotProductAttention',
+      'quantize',
+      'dequantize',
+      'quantizedMatmul',
+      'randomKey',
+      'sampleLogits',
+      'rfft',
+      'irfft',
+      'stftMagnitude',
+      'conv1d',
+      'conv2d',
+      'linalgQr',
+      'linalgSvd',
+      'linalgSolve'
+    ]) {
+      assert.ok(runtimeExports.includes(expected), `Expected ${expected} to be exported from index.js`)
+    }
 
     for (const name of runtimeExports) {
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -28,6 +49,7 @@ describe('TypeScript .d.ts export parity with runtime modules', () => {
 
   it('declares every native method of driver.js on MLXDriver in driver.d.ts', () => {
     const driverKeys = Object.keys(driver).sort()
+    assert.ok(driverKeys.length >= 130, `Expected >= 130 native driver properties, found ${driverKeys.length}`)
     for (const key of driverKeys) {
       const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const pattern = new RegExp(`\\b${escaped}\\s*(?:\\(|:)`)
