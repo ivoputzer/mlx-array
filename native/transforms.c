@@ -935,6 +935,126 @@ static napi_value Export_FreeClosure(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// ============================================================================
+// v0.4-m2: GRAPH COMPILATION (compile, enableCompile, disableCompile, setCompileMode)
+// ============================================================================
+
+static napi_value Export_CompileNew(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+  DrainDeferredClosurePayloads(env);
+
+  bool shapeless = false;
+  napi_valuetype bool_type;
+  if (napi_typeof(env, args[1], &bool_type) != napi_ok ||
+      bool_type != napi_boolean ||
+      napi_get_value_bool(env, args[1], &shapeless) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "compileNew expects a boolean shapeless flag");
+  }
+
+  mlx_closure fn_cls = { NULL };
+  if (!CreateMLXClosureFromJS(env, args[0], &fn_cls)) return NULL;
+
+  mlx_closure compiled_cls = mlx_closure_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_compile(&compiled_cls, fn_cls, shapeless);
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  mlx_closure_free(fn_cls);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_INVALID_ARG") || compiled_cls.ctx == NULL) {
+    if (compiled_cls.ctx != NULL) mlx_closure_free(compiled_cls);
+    return NULL;
+  }
+
+  ClosureResource *res = (ClosureResource *)malloc(sizeof(ClosureResource));
+  if (res == NULL) {
+    mlx_closure_free(compiled_cls);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating ClosureResource for compile");
+  }
+
+  res->magic = CLOSURE_RESOURCE_MAGIC;
+  res->cls = compiled_cls;
+  res->alive = true;
+
+  napi_value ext = NULL;
+  if (napi_create_external(env, res, GC_FinalizeClosureResource, NULL, &ext) != napi_ok) {
+    DestroyClosureResource(res);
+    free(res);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to wrap compiled ClosureResource external");
+  }
+  return ext;
+}
+
+static napi_value Export_EnableCompile(napi_env env, napi_callback_info info) {
+  (void)info;
+  EnsureEvalMutexReady();
+
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_enable_compile();
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value Export_DisableCompile(napi_env env, napi_callback_info info) {
+  (void)info;
+  EnsureEvalMutexReady();
+
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_disable_compile();
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value Export_SetCompileMode(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!GetArgs(env, info, 1, args)) return NULL;
+  EnsureEvalMutexReady();
+
+  napi_valuetype arg_type;
+  double num_val = 0.0;
+  int32_t mode_code = -1;
+  if (napi_typeof(env, args[0], &arg_type) != napi_ok ||
+      arg_type != napi_number ||
+      napi_get_value_double(env, args[0], &num_val) != napi_ok ||
+      !isfinite(num_val) ||
+      floor(num_val) != num_val ||
+      napi_get_value_int32(env, args[0], &mode_code) != napi_ok ||
+      mode_code < (int32_t)MLX_COMPILE_MODE_DISABLED ||
+      mode_code > (int32_t)MLX_COMPILE_MODE_ENABLED) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "setCompileMode expects an integer mode code in [0..3]"
+    );
+  }
+
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_set_compile_mode((mlx_compile_mode)mode_code);
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
+
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
 napi_status RegisterTransformsExports(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
     MLX_METHOD("stopGradient", Export_StopGradient),
@@ -946,7 +1066,11 @@ napi_status RegisterTransformsExports(napi_env env, napi_value exports) {
     MLX_METHOD("freeValueAndGrad", Export_FreeValueAndGrad),
     MLX_METHOD("checkpointNew", Export_CheckpointNew),
     MLX_METHOD("closureApply", Export_ClosureApply),
-    MLX_METHOD("freeClosure", Export_FreeClosure)
+    MLX_METHOD("freeClosure", Export_FreeClosure),
+    MLX_METHOD("compileNew", Export_CompileNew),
+    MLX_METHOD("enableCompile", Export_EnableCompile),
+    MLX_METHOD("disableCompile", Export_DisableCompile),
+    MLX_METHOD("setCompileMode", Export_SetCompileMode)
   };
   return napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 }

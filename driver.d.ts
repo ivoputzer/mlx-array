@@ -561,6 +561,10 @@ export interface MLXDriver {
     inputs: NativeArrayHandle[]
   ): NativeArrayHandle[]
   freeClosure (handle: NativeClosureHandle): boolean
+  compileNew (fn: NativeTraceCallback, shapeless: boolean): NativeClosureHandle
+  enableCompile (): void
+  disableCompile (): void
+  setCompileMode (modeCode: 0 | 1 | 2 | 3): void
 }
 
 declare const driver: MLXDriver

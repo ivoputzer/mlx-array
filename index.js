@@ -188,5 +188,9 @@ export {
   jvp,
   valueAndGrad,
   grad,
-  checkpoint
+  checkpoint,
+  compile,
+  enableCompile,
+  disableCompile,
+  setCompileMode
 } from './lib/transforms.js'

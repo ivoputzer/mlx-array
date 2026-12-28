@@ -1455,3 +1455,33 @@ export declare function grad (
 export declare function checkpoint<Fn extends (...args: any[]) => any> (
   fn: Fn
 ): DisposableTransformCallable<Fn>
+
+export type CompileMode = 'disabled' | 'no_simplify' | 'no_fuse' | 'enabled'
+
+export interface CompileOptions {
+  /**
+   * Compile a shape-agnostic computation graph (`false` default) that replays across varying batch/sequence
+   * dimensions of matching rank & dtype without re-tracing.
+   */
+  shapeless?: boolean
+}
+
+export type MLXCompiledFunction<Fn extends (...args: any[]) => any> = DisposableTransformCallable<Fn>
+
+/**
+ * Compiles `fn` into simplified, fused Apple Silicon Metal kernels, supporting arbitrary nested parameter/output
+ * trees (including `valueAndGrad()` + functional optimizer steppers) and `using` disposal.
+ */
+export declare function compile<Fn extends (...args: any[]) => any> (
+  fn: Fn,
+  options?: CompileOptions | null
+): MLXCompiledFunction<Fn>
+
+/** Enables global MLX graph compilation (`'enabled'` mode, default). */
+export declare function enableCompile (): void
+
+/** Dynamically disables MLX graph compilation globally (`compile()` wrappers execute `fn` eagerly). */
+export declare function disableCompile (): void
+
+/** Sets the global MLX compilation mode (`'disabled' | 'no_simplify' | 'no_fuse' | 'enabled'`). */
+export declare function setCompileMode (mode: CompileMode): void

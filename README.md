@@ -11,7 +11,7 @@
 Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math for **Node.js**, bridging V8 JavaScript and Apple's **MLX** Metal GPU engine via an ultra-thin C Node-API (`N-API v8`) addon.
 
 - **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 24.0.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
-- **Focused AI, LLM & media surface**: implements the high-leverage Apple Silicon primitives needed for **4-Bit Quantized Transformer & MoE Inference** (`fastRmsNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantizedMatmul`, `gatherQmm`, on-GPU `sampleLogits`), **Inline Custom Apple Metal Kernels** (`fastMetalKernel` / `MLXMetalKernel`), **Semantic Embeddings & RAG**, **Spatial Vision, Diffusion VAEs & Spectral Audio DSP** (`prepareImageTensor`, `groupNorm`, `conv1d`/`conv2d`, `convTranspose1d`/`convTranspose2d`, `upsampleNearest2d`, `einsum`, `rfft`/`irfft`, `fft2`/`ifft2`, `stftMagnitude`), **Accelerate LAPACK Linear Algebra**, and **Safetensors / NPY Disk I/O**.
+- **Focused AI, LLM & media surface**: implements the high-leverage Apple Silicon primitives needed for **Autograd & Compiled Graph Fusion** (`valueAndGrad`, `grad`, `vjp`, `jvp`, `checkpoint`, `compile`, `treeMap`), **4-Bit Quantized Transformer & MoE Inference** (`fastRmsNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantizedMatmul`, `gatherQmm`, on-GPU `sampleLogits`), **Inline Custom Apple Metal Kernels** (`fastMetalKernel` / `MLXMetalKernel`), **Semantic Embeddings & RAG**, **Spatial Vision, Diffusion VAEs & Spectral Audio DSP** (`prepareImageTensor`, `groupNorm`, `conv1d`/`conv2d`, `convTranspose1d`/`convTranspose2d`, `upsampleNearest2d`, `einsum`, `rfft`/`irfft`, `fft2`/`ifft2`, `stftMagnitude`), **Accelerate LAPACK Linear Algebra**, and **Safetensors / NPY Disk I/O**.
 - **Deterministic Unified Memory lifecycle**: first-class Node 24+ `using` (`[Symbol.dispose]`), synchronous `tidy()` and `AsyncLocalStorage`-isolated `asyncTidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
 - **Never crashes the Node process**: lazy Metal device initialization (`import 'mlx-array'` succeeds even on headless/sandboxed CI without a GPU) and thread-local `mlx-c` exception trapping turning every invalid shape, dtype, or path into a typed `MLXError` (`err.code = 'MLX_ERR_*'`).
 
@@ -267,6 +267,35 @@ using out = tidy(() => {
 })
 ```
 
+### 8. Pure-JS 4-Bit LoRA Autograd & Compiled Graph Fusion (`valueAndGrad` + `compile` + `treeMap`)
+
+```js
+import {
+  add, sub, mul, square, mean, matmul,
+  quantizedMatmul, treeMap, valueAndGrad, compile, evalSync, tidy
+} from 'mlx-array'
+
+// Differentiate wrt nested `{ loraA, loraB }` parameter tree while frozen 4-bit weights stay untouched!
+using lossAndGrad = valueAndGrad((params, xBatch, yBatch) => {
+  const base = quantizedMatmul(xBatch, frozenQ4.weights, frozenQ4.scales, frozenQ4.biases)
+  const pred = add(base, mul(2.0, matmul(matmul(xBatch, params.loraA), params.loraB)))
+  return mean(square(sub(pred, yBatch)))
+})
+
+// Fuse forward pass + reverse-mode VJP backward pass + parameter update into compiled Metal kernels:
+using trainStep = compile((params, xBatch, yBatch) => {
+  const [loss, grads] = lossAndGrad(params, xBatch, yBatch)
+  const nextParams = treeMap((p, g) => sub(p, mul(0.05, g)), params, grads)
+  return [loss, nextParams]
+})
+
+const [loss, nextParams] = tidy(() => {
+  const [l, updated] = trainStep(params, xBatch, yBatch)
+  evalSync(l, updated.loraA, updated.loraB)
+  return [l, updated]
+})
+```
+
 ---
 
 ## API Overview
@@ -281,6 +310,7 @@ using out = tidy(() => {
 | **Elementwise & Activations** | `add`, `sub`, `mul`, `div`, `pow`, `atan2`, `minimum`, `maximum`, `equal`, `notEqual`, `less`, `lessEqual`, `greater`, `greaterEqual`, `neg`, `abs`, `sqrt`, `rsqrt`, `square`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `floor`, `ceil`, `round`, `sign`, `isnan`, `isinf`, `isfinite`, `erf`, `tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `where`, `clip` |
 | **Reductions** | `sum`, `mean`, `min`, `max`, `logsumexp`, `variance` (aliased as `var`), `std`, `norm`, `argmax`, `argmin` |
 | **Fused Transformer, MoE & Custom Metal** | `fastRmsNorm`, `fastLayerNorm`, `fastRope`, `fastScaledDotProductAttention`, `groupNorm`, `fastMetalKernel`, `quantize`, `dequantize`, `quantizedMatmul`, `gatherQmm` |
+| **Autograd, Trees & Graph Compilation** | `valueAndGrad`, `grad`, `vjp`, `jvp`, `stopGradient` (plus `.stopGradient()`), `checkpoint`, `compile`, `enableCompile`, `disableCompile`, `setCompileMode`, `treeFlatten`, `treeUnflatten`, `treeMap` |
 | **PRNG & Token Samplers** | `randomSeed`, `randomKey`, `randomSplit`, `randomUniform`, `randomNormal`, `randomBernoulli`, `randomRandint`, `randomCategorical`, `sampleLogits` |
 | **Embeddings, Vision & Audio DSP** | `matmul`, `dot`, `softmax`, `logSoftmax`, `topK`, `l2Normalize`, `cosineSimilarity`, `meanPool`, `clsPool`, `prepareImageTensor`, `rfft`, `rfftMagnitude`, `irfft`, `fft2`, `ifft2`, `hannWindow`, `stftMagnitude`, `conv1d`, `conv2d`, `convTranspose1d`, `convTranspose2d`, `upsampleNearest2d` |
 | **Matrix Decompositions (`linalg`)** | `linalgQr`, `linalgSvd`, `linalgInv`, `linalgCholesky`, `linalgSolve`, `linalgCross` |

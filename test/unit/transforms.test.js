@@ -22,7 +22,11 @@ import {
   jvp,
   valueAndGrad,
   grad,
-  checkpoint
+  checkpoint,
+  compile,
+  enableCompile,
+  disableCompile,
+  setCompileMode
 } from '../../lib/transforms.js'
 
 function installTransformsMock () {
@@ -193,9 +197,34 @@ function installTransformsMock () {
 
   mock.method(driver, 'checkpointNew', traceFn => {
     const ch = { ckptId: nextId++ }
-    ckptClosures.set(ch, { alive: true, traceFn })
+    ckptClosures.set(ch, { alive: true, kind: 'checkpoint', traceFn })
     calls.push({ op: 'checkpointNew' })
     return ch
+  })
+
+  mock.method(driver, 'compileNew', (traceFn, shapeless) => {
+    const ch = { compileId: nextId++ }
+    ckptClosures.set(ch, {
+      alive: true,
+      kind: 'compile',
+      shapeless,
+      traceFn,
+      tapes: new Map()
+    })
+    calls.push({ op: 'compileNew', shapeless })
+    return ch
+  })
+
+  mock.method(driver, 'enableCompile', () => {
+    calls.push({ op: 'enableCompile' })
+  })
+
+  mock.method(driver, 'disableCompile', () => {
+    calls.push({ op: 'disableCompile' })
+  })
+
+  mock.method(driver, 'setCompileMode', modeCode => {
+    calls.push({ op: 'setCompileMode', modeCode })
   })
 
   mock.method(driver, 'closureApply', (ch, inputHandles) => {
@@ -204,6 +233,42 @@ function installTransformsMock () {
       const err = new Error('Disposed closure')
       err.code = 'MLX_ERR_DISPOSED'
       throw err
+    }
+    if (entry.kind === 'compile') {
+      const sig = entry.shapeless
+        ? inputHandles.map(h => `${live(h).dtypeCode}:${live(h).shape.length}`).join('|')
+        : inputHandles.map(h => `${live(h).dtypeCode}:${live(h).shape.join('x')}`).join('|')
+      let tapeSpecs = entry.tapes.get(sig)
+      if (!tapeSpecs) {
+        const tracedOuts = invokeSimulatedTrace(entry.traceFn, inputHandles)
+        tapeSpecs = tracedOuts.map((outH, idx) => {
+          const outE = live(outH)
+          const matchInIdx = inputHandles.findIndex(inH => {
+            const inE = live(inH)
+            return inE.dtypeCode === outE.dtypeCode &&
+              inE.shape.length === outE.shape.length &&
+              inE.shape.every((d, k) => d === outE.shape[k])
+          })
+          return {
+            shape: [...outE.shape],
+            dtypeCode: outE.dtypeCode,
+            fromInputIdx: entry.shapeless ? matchInIdx : -1,
+            outIdx: idx
+          }
+        })
+        entry.tapes.set(sig, tapeSpecs)
+        calls.push({ op: 'closureApply', kind: 'compile_trace', inCount: inputHandles.length, outCount: tracedOuts.length })
+        return tracedOuts
+      }
+      // Simulate C++ CompileCache hit WITHOUT invoking JS traceFn!
+      const replayed = tapeSpecs.map(spec => {
+        const outShape = spec.fromInputIdx >= 0
+          ? [...live(inputHandles[spec.fromInputIdx]).shape]
+          : spec.shape
+        return make(outShape, spec.dtypeCode)
+      })
+      calls.push({ op: 'closureApply', kind: 'compile_replay', inCount: inputHandles.length, outCount: replayed.length })
+      return replayed
     }
     const outputs = invokeSimulatedTrace(entry.traceFn, inputHandles)
     calls.push({ op: 'closureApply', inCount: inputHandles.length, outCount: outputs.length })
@@ -469,5 +534,162 @@ describe('v0.4-m1 autograd, parameter trees & function transforms unit tests (mo
     assert.throws(() => emptyArgCkpt(42), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
     using badRetCkpt = checkpoint(() => 42)
     assert.throws(() => badRetCkpt(x), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+  })
+
+  it('caches outDef skeletons across C++ CompileCache replays, evicts failed first traces, and handles compile modes & disposal', () => {
+    const { calls, countAlive, countAliveCkpt } = installTransformsMock()
+
+    using loraA = zeros([8, 4])
+    using loraB = ones([4, 8])
+    using x4 = ones([4, 8])
+    using x9 = ones([9, 8])
+    using x17 = ones([17, 8])
+    const base = countAlive()
+
+    try {
+      // 1. Fixed-shape C++ tape replay reconstructs [loss, { loraA, loraB }] without re-entering JS traceFn
+      let traceCount = 0
+      const compiledStep = compile((params, x) => {
+        traceCount++
+        const loss = sum(x)
+        return [loss, { loraA: add(params.loraA, 1), loraB: mul(params.loraB, 2), tag: 'ok' }]
+      })
+
+      for (let i = 0; i < 4; i++) {
+        tidy(() => {
+          const [loss, nextP] = compiledStep({ loraA, loraB }, x4)
+          assert.deepEqual(loss.shape, [])
+          assert.deepEqual(nextP.loraA.shape, [8, 4])
+          assert.deepEqual(nextP.loraB.shape, [4, 8])
+          assert.equal(nextP.tag, 'ok')
+        })
+      }
+      assert.equal(traceCount, 1, 'C++ tape replay must reuse cached outDef with traceCount === 1')
+      assert.equal(compiledStep.disposed, false, 'tidy() must never auto-dispose compiledFn')
+      assert.equal(countAlive(), base, 'tidy() must dispose all replayed output leaves')
+
+      // New batch shape [9, 8] triggers 1 re-trace, then returning to [4, 8] replays from cache!
+      tidy(() => {
+        const [loss9, next9] = compiledStep({ loraA, loraB }, x9)
+        assert.deepEqual(loss9.shape, [])
+        assert.deepEqual(next9.loraA.shape, [8, 4])
+      })
+      assert.equal(traceCount, 2)
+      tidy(() => {
+        const [loss4Again] = compiledStep({ loraA, loraB }, x4)
+        assert.deepEqual(loss4Again.shape, [])
+      })
+      assert.equal(traceCount, 2, 'returning to previously-traced shape must hit C++ CompileCache')
+
+      // 2. Compile mode switches ('no_fuse', 'no_simplify', 'disabled', 'enabled') & multi-handle disposal
+      setCompileMode('no_fuse')
+      tidy(() => {
+        compiledStep({ loraA, loraB }, x4)
+      })
+      assert.equal(traceCount, 3, 'switching compile mode must compile under a dedicated cache key')
+      assert.equal(countAliveCkpt(), 2)
+
+      disableCompile()
+      tidy(() => {
+        compiledStep({ loraA, loraB }, x4)
+        compiledStep({ loraA, loraB }, x4)
+      })
+      assert.equal(traceCount, 5, 'disableCompile() must dynamically bypass compiled cache eagerly')
+
+      setCompileMode('no_simplify')
+      enableCompile()
+      tidy(() => {
+        compiledStep({ loraA, loraB }, x4)
+      })
+      assert.equal(traceCount, 5, 're-enabling compile hits existing enabled closure cache')
+
+      // Dispose frees EVERY cached ClosureResource across modes and is idempotent
+      assert.equal(compiledStep.dispose(), true)
+      assert.equal(compiledStep.dispose(), false)
+      assert.equal(compiledStep.disposed, true)
+      assert.equal(countAliveCkpt(), 0, 'compiledStep.dispose() must free all cached ClosureResources')
+      assert.throws(() => compiledStep({ loraA, loraB }, x4), err => err instanceof MLXError && err.code === ERR_CODES.DISPOSED)
+
+      // 3. { shapeless: true } replays across B = 4, 9, 17 with traceCount === 1
+      let shapelessTraces = 0
+      {
+        using shapelessFn = compile(x => {
+          shapelessTraces++
+          return add(x, 1)
+        }, { shapeless: true })
+
+        for (const bx of [x4, x9, x17, x4]) {
+          using y = shapelessFn(bx)
+          assert.deepEqual(y.shape, bx.shape)
+        }
+        assert.equal(shapelessTraces, 1)
+      }
+      assert.equal(countAliveCkpt(), 0)
+
+      // 4. First-trace throw evicts & frees failed cache entry so subsequent call traces cleanly
+      let shouldFail = true
+      let retryTraces = 0
+      {
+        using flakyCompiled = compile(x => {
+          retryTraces++
+          if (shouldFail) throw new RangeError('boom on first trace')
+          return mul(x, 2)
+        })
+
+        assert.throws(
+          () => flakyCompiled(x4),
+          err => err instanceof RangeError && err.message === 'boom on first trace'
+        )
+        assert.equal(countAliveCkpt(), 0, 'failed first trace must evict and free its ClosureResource immediately')
+
+        shouldFail = false
+        using recovered = flakyCompiled(x4)
+        assert.deepEqual(recovered.shape, [4, 8])
+        assert.equal(retryTraces, 2)
+      }
+
+      // 5. Primitive vs non-primitive static arguments & validation contracts
+      {
+        let staticTraces = 0
+        using withPrimStatic = compile((x, cfg) => {
+          staticTraces++
+          return mul(x, cfg.scale)
+        })
+        using a1 = withPrimStatic(x4, { scale: 2, flag: true, tag: null, big: 1n, u: undefined, negZero: -0 })
+        using a2 = withPrimStatic(x4, { scale: 2, flag: true, tag: null, big: 1n, u: undefined, negZero: -0 })
+        assert.equal(staticTraces, 1, 'matching primitive statics reuse compiled closure')
+        using a3 = withPrimStatic(x4, { scale: 3, flag: true, tag: null, big: 1n, u: undefined, negZero: 0 })
+        assert.equal(staticTraces, 2, 'changed primitive static compiles distinct constant graph')
+        assert.deepEqual(a1.shape, [4, 8])
+        assert.deepEqual(a2.shape, [4, 8])
+        assert.deepEqual(a3.shape, [4, 8])
+
+        // Unserializable static object falls back to scoped uncached closure freed immediately
+        using withObjStatic = compile((x, buf) => {
+          assert.equal(buf.byteLength, 2)
+          return add(x, 1)
+        })
+        using b1 = withObjStatic(x4, new Uint8Array([1, 2]))
+        assert.deepEqual(b1.shape, [4, 8])
+      }
+      assert.equal(countAliveCkpt(), 0)
+      assert.equal(countAlive(), base)
+
+      assert.throws(() => compile('not-fn'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => compile(x => x, 'bad'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => compile(x => x, { shapeless: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => setCompileMode('turbo'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => setCompileMode(3), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+      using noInCompiled = compile(() => x4)
+      assert.throws(() => noInCompiled(123), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+      using noOutCompiled = compile(() => ({ ok: true }))
+      assert.throws(() => noOutCompiled(x4), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+      disableCompile()
+      assert.throws(() => noOutCompiled(x4), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+      enableCompile()
+      assert.ok(calls.some(c => c.op === 'setCompileMode'))
+    } finally {
+      enableCompile()
+    }
   })
 })
