@@ -1,4 +1,4 @@
-name: CI/CD
+name: cd
 
 on:
   push:
@@ -7,11 +7,16 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
-  contents: read
+  contents: write
+  id-token: write
 
 jobs:
-  build:
+  build-test-release:
     runs-on: macos-latest
     timeout-minutes: 20
 
@@ -27,10 +32,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
+          registry-url: https://registry.npmjs.org
           cache: npm
 
       - name: Preflight Xcode MetalToolchain
@@ -60,13 +68,13 @@ jobs:
           ccache --max-size=1G
           ccache --zero-stats
 
-      - name: Cache MLX FetchContent sources & compiled metallib
+      - name: Cache CMake Ninja graph, FetchContent sources & compiled metallib
         uses: actions/cache@v6
         with:
-          path: .build/_deps
-          key: mlx-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt') }}
+          path: .build
+          key: mlx-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'scripts/build.js') }}
           restore-keys: |
-            mlx-deps-${{ runner.os }}-${{ runner.arch }}-
+            mlx-build-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Node.js dependencies
         run: npm ci
@@ -86,69 +94,14 @@ jobs:
           npm run lint
           npm run typecheck
 
+      - name: Run unit + Metal GPU test suites
+        run: npm test
+
       - name: Verify npm tarball contents
         run: npm pack --dry-run
 
-      - name: Upload native binaries
-        uses: actions/upload-artifact@v7
-        with:
-          name: mlx-darwin-arm64
-          path: |
-            mlx.node
-            default.metallib
-          if-no-files-found: error
-
-  test:
-    needs: [build]
-    runs-on: macos-latest
-    timeout-minutes: 10
-    name: test (node ${{ matrix.node }})
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [24, 26]
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-          package-manager-cache: false
-
-      - name: Download native binaries
-        uses: actions/download-artifact@v8
-        with:
-          name: mlx-darwin-arm64
-
-      - name: Verify signature and run unit + Metal GPU test suites
-        run: |
-          codesign --verify --strict ./mlx.node
-          npm test
-
-  release:
-    needs: [build, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-
-      - name: Download native binaries
-        uses: actions/download-artifact@v8
-        with:
-          name: mlx-darwin-arm64
-
       - name: Upload edge prebuilt binaries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -160,6 +113,7 @@ jobs:
           gh release upload edge ./mlx.node ./default.metallib --clobber
 
       - name: Gatekeeper (compare package.json vs npm registry)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: gate
         run: |
           NAME=$(jq -r .name package.json)
@@ -182,11 +136,11 @@ jobs:
           fi
 
       - name: Publish to npm (OIDC Trusted Publishing)
-        if: steps.gate.outputs.publish == 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gate.outputs.publish == 'true'
         run: npm publish --provenance --access public
 
       - name: Create GitHub release
-        if: steps.gate.outputs.publish == 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

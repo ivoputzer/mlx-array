@@ -133,6 +133,29 @@ function findMetallib (dir) {
   return null
 }
 
+function inspectExistingCache () {
+  const cachePath = path.join(buildDir, 'CMakeCache.txt')
+  if (!existsSync(cachePath)) {
+    return { isFreshConfigure: true, needsReconfigure: true, staleToolchain: false }
+  }
+  const cacheText = readFileSync(cachePath, 'utf8')
+
+  const xcodePaths = cacheText.match(/\/Applications\/Xcode[^\s:;]*/g) || []
+  for (const p of new Set(xcodePaths)) {
+    if (!existsSync(p)) {
+      return { isFreshConfigure: true, needsReconfigure: true, staleToolchain: true }
+    }
+  }
+
+  const nodeMatch = cacheText.match(/^NODE_INCLUDE_DIR:[^=]+=(.+)$/m)
+  const cachedNodeInclude = nodeMatch ? nodeMatch[1].trim() : ''
+  return {
+    isFreshConfigure: false,
+    needsReconfigure: cachedNodeInclude !== nodeIncludeDir,
+    staleToolchain: false
+  }
+}
+
 function detectGenerator (hasNinja) {
   const cachePath = path.join(buildDir, 'CMakeCache.txt')
   if (existsSync(cachePath)) {
@@ -144,13 +167,21 @@ function detectGenerator (hasNinja) {
 
 const env = resolveBuildEnv()
 env.CMAKE_BUILD_PARALLEL_LEVEL = String(jobs)
-const isFreshConfigure = !existsSync(path.join(buildDir, 'CMakeCache.txt'))
+const cacheState = inspectExistingCache()
+if (cacheState.staleToolchain) {
+  cleanRestoredDepsArtifacts({ removeBuildDirs: true })
+  rmSync(path.join(buildDir, 'CMakeCache.txt'), { force: true })
+  rmSync(path.join(buildDir, 'CMakeFiles'), { recursive: true, force: true })
+  rmSync(path.join(buildDir, 'build.ninja'), { force: true })
+  rmSync(path.join(buildDir, 'Makefile'), { force: true })
+}
+const { isFreshConfigure, needsReconfigure } = cacheState
 const hasNinja = isFreshConfigure && spawnSync('ninja', ['--version'], { stdio: 'ignore', env }).status === 0
 const generator = detectGenerator(hasNinja)
 
 console.log(`build: generator=${generator} jobs=${jobs}`)
 
-if (isFreshConfigure || cmakeOnly) {
+if (isFreshConfigure || needsReconfigure || cmakeOnly) {
   const generatorArgs = []
   const launcherArgs = []
 
@@ -185,15 +216,28 @@ if (isFreshConfigure || cmakeOnly) {
   try {
     execFileSync('cmake', configureArgs, { cwd: rootDir, stdio: 'inherit', env })
   } catch (err) {
-    if (!isFreshConfigure || !existsSync(path.join(buildDir, '_deps'))) {
+    if (!existsSync(path.join(buildDir, '_deps'))) {
       throw err
     }
-    // Recover cleanly if a restored .build/_deps/*-build cache had incompatible CMake artifacts
+    // Recover cleanly if a restored .build cache had incompatible CMake/SDK artifacts
     cleanRestoredDepsArtifacts({ removeBuildDirs: true })
     rmSync(path.join(buildDir, 'CMakeCache.txt'), { force: true })
     rmSync(path.join(buildDir, 'CMakeFiles'), { recursive: true, force: true })
     rmSync(path.join(buildDir, 'build.ninja'), { force: true })
-    execFileSync('cmake', configureArgs, { cwd: rootDir, stdio: 'inherit', env })
+    rmSync(path.join(buildDir, 'Makefile'), { force: true })
+    const retryArgs = [
+      '-S',
+      rootDir,
+      '-B',
+      buildDir,
+      ...(spawnSync('ninja', ['--version'], { stdio: 'ignore', env }).status === 0 ? ['-G', 'Ninja'] : []),
+      '-DCMAKE_BUILD_TYPE=Release',
+      `-DNODE_INCLUDE_DIR=${nodeIncludeDir}`,
+      ...(env.CMAKE_C_COMPILER_LAUNCHER ? [`-DCMAKE_C_COMPILER_LAUNCHER=${env.CMAKE_C_COMPILER_LAUNCHER}`] : []),
+      ...(env.CMAKE_CXX_COMPILER_LAUNCHER ? [`-DCMAKE_CXX_COMPILER_LAUNCHER=${env.CMAKE_CXX_COMPILER_LAUNCHER}`] : []),
+      ...resolveCachedFetchContentArgs(env)
+    ]
+    execFileSync('cmake', retryArgs, { cwd: rootDir, stdio: 'inherit', env })
   }
 }
 
