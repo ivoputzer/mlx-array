@@ -17,6 +17,8 @@ extern bool mlx_bridge_has_metal_device(void);
 
 #define ARRAY_RESOURCE_MAGIC 0x4D4C5841u
 #define METAL_KERNEL_RESOURCE_MAGIC 0x4D4C584Bu
+#define CLOSURE_RESOURCE_MAGIC 0x4D4C5843u
+#define VALUE_AND_GRAD_RESOURCE_MAGIC 0x4D4C5847u
 
 typedef struct {
   uint32_t magic;
@@ -32,6 +34,18 @@ typedef struct {
   uint32_t num_inputs;
   uint32_t num_outputs;
 } MetalKernelResource;
+
+typedef struct {
+  uint32_t magic;
+  mlx_closure cls;
+  bool alive;
+} ClosureResource;
+
+typedef struct {
+  uint32_t magic;
+  mlx_closure_value_and_grad vag;
+  bool alive;
+} ValueAndGradResource;
 
 extern _Thread_local char tls_mlx_error[1024];
 extern _Thread_local bool tls_has_error;
@@ -50,6 +64,7 @@ static inline void ResetMLXError(void) {
 
 napi_value ThrowMLXError(napi_env env, const char *code, const char *msg);
 bool CheckMLXStatus(napi_env env, int status, const char *fallback_code);
+void EnsureEvalMutexReady(void);
 bool EnsureMetalReady(napi_env env);
 
 bool DestroyArrayResource(napi_env env, ArrayResource *res);
@@ -77,5 +92,6 @@ napi_status RegisterFastQuantExports(napi_env env, napi_value exports);
 napi_status RegisterRandomExports(napi_env env, napi_value exports);
 napi_status RegisterFftConvExports(napi_env env, napi_value exports);
 napi_status RegisterLinalgSortExports(napi_env env, napi_value exports);
+napi_status RegisterTransformsExports(napi_env env, napi_value exports);
 
 #endif

@@ -59,6 +59,7 @@ add_library(mlx_node_addon MODULE
   native/random_ops.c
   native/fft_conv.c
   native/linalg_sort.c
+  native/transforms.c
   native/metal_check.m
 )
 

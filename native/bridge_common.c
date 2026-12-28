@@ -5,11 +5,24 @@
 _Thread_local char tls_mlx_error[1024];
 _Thread_local bool tls_has_error = false;
 
+static pthread_once_t g_eval_mutex_once = PTHREAD_ONCE_INIT;
 static pthread_once_t g_metal_once = PTHREAD_ONCE_INIT;
-pthread_mutex_t g_eval_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_eval_mutex;
 size_t g_cache_limit = 0;
 mlx_stream g_gpu_stream = { NULL };
 mlx_stream g_cpu_stream = { NULL };
+
+static void InitEvalMutexOnce(void) {
+  pthread_mutexattr_t attr;
+  pthread_mutexattr_init(&attr);
+  pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&g_eval_mutex, &attr);
+  pthread_mutexattr_destroy(&attr);
+}
+
+void EnsureEvalMutexReady(void) {
+  pthread_once(&g_eval_mutex_once, InitEvalMutexOnce);
+}
 
 void Bridge_OnMLXError(const char *msg, void *data) {
   (void)data;
@@ -69,6 +82,7 @@ static void InitMetalRuntimeOnce(void) {
 }
 
 bool EnsureMetalReady(napi_env env) {
+  EnsureEvalMutexReady();
   if (!mlx_bridge_has_metal_device()) {
     ThrowMLXError(
       env,

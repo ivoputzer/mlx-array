@@ -2434,6 +2434,7 @@ static napi_value Export_LoadSafetensors(napi_env env, napi_callback_info info) 
 // ============================================================================
 
 static napi_value init(napi_env env, napi_value exports) {
+  EnsureEvalMutexReady();
   mlx_set_error_handler(&Bridge_OnMLXError, NULL, NULL);
 
   napi_value version_val;
@@ -2563,6 +2564,7 @@ static napi_value init(napi_env env, napi_value exports) {
   if (RegisterRandomExports(env, exports) != napi_ok) return NULL;
   if (RegisterFftConvExports(env, exports) != napi_ok) return NULL;
   if (RegisterLinalgSortExports(env, exports) != napi_ok) return NULL;
+  if (RegisterTransformsExports(env, exports) != napi_ok) return NULL;
   return exports;
 }
 

@@ -179,3 +179,14 @@ export {
   linalgSolve,
   linalgCross
 } from './lib/linalg.js'
+export {
+  treeFlatten,
+  treeUnflatten,
+  treeMap,
+  stopGradient,
+  vjp,
+  jvp,
+  valueAndGrad,
+  grad,
+  checkpoint
+} from './lib/transforms.js'

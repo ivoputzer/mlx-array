@@ -17,10 +17,28 @@ export interface RawMemorySnapshot {
 
 export type NativeArrayHandle = object
 export type NativeMetalKernelHandle = object
+export type NativeClosureHandle = object
+export type NativeValueAndGradHandle = object
+export type NativeTraceCallback = (inputs: NativeArrayHandle[]) => NativeArrayHandle[]
 export type RawMetalTemplateArgTuple =
   | [string, 0, number]
   | [string, 1, number]
   | [string, 2, boolean]
+
+export interface RawVjpResult {
+  outputs: NativeArrayHandle[]
+  vjps: NativeArrayHandle[]
+}
+
+export interface RawJvpResult {
+  outputs: NativeArrayHandle[]
+  jvps: NativeArrayHandle[]
+}
+
+export interface RawValueAndGradResult {
+  values: NativeArrayHandle[]
+  grads: NativeArrayHandle[]
+}
 
 export interface RawTopKResult {
   values: NativeArrayHandle
@@ -515,6 +533,34 @@ export interface MLXDriver {
   linalgCholesky (a: NativeArrayHandle, upper: boolean): NativeArrayHandle
   linalgSolve (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
   linalgCross (a: NativeArrayHandle, b: NativeArrayHandle, axis: number): NativeArrayHandle
+
+  stopGradient (a: NativeArrayHandle): NativeArrayHandle
+  cloneArrayRef (a: NativeArrayHandle): NativeArrayHandle
+  vjp (
+    fn: NativeTraceCallback,
+    primals: NativeArrayHandle[],
+    cotangents: NativeArrayHandle[]
+  ): RawVjpResult
+  jvp (
+    fn: NativeTraceCallback,
+    primals: NativeArrayHandle[],
+    tangents: NativeArrayHandle[]
+  ): RawJvpResult
+  valueAndGradNew (
+    fn: NativeTraceCallback,
+    argnums: Int32Array
+  ): NativeValueAndGradHandle
+  valueAndGradApply (
+    handle: NativeValueAndGradHandle,
+    inputs: NativeArrayHandle[]
+  ): RawValueAndGradResult
+  freeValueAndGrad (handle: NativeValueAndGradHandle): boolean
+  checkpointNew (fn: NativeTraceCallback): NativeClosureHandle
+  closureApply (
+    handle: NativeClosureHandle,
+    inputs: NativeArrayHandle[]
+  ): NativeArrayHandle[]
+  freeClosure (handle: NativeClosureHandle): boolean
 }
 
 declare const driver: MLXDriver
