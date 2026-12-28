@@ -49,6 +49,17 @@ export interface RawComplexPairResult {
   imag: NativeArrayHandle
 }
 
+export interface RawQrResult {
+  q: NativeArrayHandle
+  r: NativeArrayHandle
+}
+
+export interface RawSvdResult {
+  u: NativeArrayHandle
+  s: NativeArrayHandle
+  vt: NativeArrayHandle
+}
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -371,6 +382,38 @@ export interface MLXDriver {
     dilW: number,
     groups: number
   ): NativeArrayHandle
+
+  sort (a: NativeArrayHandle, axis: number | null): NativeArrayHandle
+  argsort (a: NativeArrayHandle, axis: number | null): NativeArrayHandle
+  argpartition (a: NativeArrayHandle, kth: number, axis: number | null): NativeArrayHandle
+  takeAlongAxis (
+    a: NativeArrayHandle,
+    indices: NativeArrayHandle,
+    axis: number | null
+  ): NativeArrayHandle
+  cumsum (
+    a: NativeArrayHandle,
+    axis: number | null,
+    reverse: boolean,
+    inclusive: boolean,
+    dtypeCode?: number | null
+  ): NativeArrayHandle
+  repeat (a: NativeArrayHandle, repeats: number, axis: number | null): NativeArrayHandle
+  tile (a: NativeArrayHandle, reps: Int32Array): NativeArrayHandle
+  pad (
+    a: NativeArrayHandle,
+    axes: Int32Array,
+    lowPad: Int32Array,
+    highPad: Int32Array,
+    padValue: NativeArrayHandle,
+    mode: 'constant' | 'edge'
+  ): NativeArrayHandle
+  linalgQr (a: NativeArrayHandle): RawQrResult
+  linalgSvd (a: NativeArrayHandle, computeUv: boolean): RawSvdResult | NativeArrayHandle
+  linalgInv (a: NativeArrayHandle): NativeArrayHandle
+  linalgCholesky (a: NativeArrayHandle, upper: boolean): NativeArrayHandle
+  linalgSolve (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  linalgCross (a: NativeArrayHandle, b: NativeArrayHandle, axis: number): NativeArrayHandle
 }
 
 declare const driver: MLXDriver
