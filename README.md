@@ -1,7 +1,8 @@
 # `mlx-array`
-[![ci](https://img.shields.io/github/actions/workflow/status/ivoputzer/mlx-array/ci.yml?style=flat-square&label=ci)](https://github.com/ivoputzer/mlx-array/actions/workflows/ci.yml)
+[![cd](https://img.shields.io/github/actions/workflow/status/ivoputzer/mlx-array/cd.yml?style=flat-square&label=cd)](https://github.com/ivoputzer/mlx-array/actions/workflows/cd.yml)
 [![dependencies](https://img.shields.io/badge/dependencies-0-blue.svg?style=flat-square&colorB=44CC11)](package.json)
 [![linter](https://img.shields.io/badge/style-neostandard-brightgreen.svg?style=flat-square)](https://github.com/neostandard/neostandard)
+[![coverage](https://img.shields.io/coverallsCoverage/github/ivoputzer/mlx-array?branch=main&style=flat-square)](https://coveralls.io/github/ivoputzer/mlx-array?branch=main)
 [![platform](https://img.shields.io/badge/platform-darwin--arm64-blue.svg?style=flat-square)](https://github.com/ml-explore/mlx)
 [![node](https://img.shields.io/badge/node-24%2B-blue.svg?style=flat-square)](https://nodejs.org/docs/latest-v24.x/api)
 [![version](https://img.shields.io/npm/v/mlx-array.svg?style=flat-square&colorB=007EC6)](https://www.npmjs.com/package/mlx-array)
