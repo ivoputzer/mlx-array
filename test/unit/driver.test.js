@@ -1,7 +1,10 @@
 import { describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { readFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import driver from '../../driver.js'
 import { memorySnapshot, isMetalAvailable } from '../../lib/memory.js'
 
@@ -60,6 +63,20 @@ describe('driver.js mutable proxy contract', () => {
       assert.equal(isMetalAvailable(), false)
     } finally {
       metalMock.mock.restore()
+    }
+  })
+
+  it('fails fast with MODULE_NOT_FOUND when mlx.node is absent in an isolated directory', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-driver-missing-'))
+    const isolatedDriver = path.join(tmpDir, 'driver.js')
+    try {
+      await copyFile(new URL('../../driver.js', import.meta.url), isolatedDriver)
+      await assert.rejects(
+        () => import(pathToFileURL(isolatedDriver).href),
+        err => err && err.code === 'MODULE_NOT_FOUND'
+      )
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true })
     }
   })
 })
