@@ -1,0 +1,391 @@
+#include "bridge.h"
+#include <dlfcn.h>
+#include <libgen.h>
+
+_Thread_local char tls_mlx_error[1024];
+_Thread_local bool tls_has_error = false;
+
+static pthread_once_t g_metal_once = PTHREAD_ONCE_INIT;
+pthread_mutex_t g_eval_mutex = PTHREAD_MUTEX_INITIALIZER;
+size_t g_cache_limit = 0;
+mlx_stream g_gpu_stream = { NULL };
+mlx_stream g_cpu_stream = { NULL };
+
+void Bridge_OnMLXError(const char *msg, void *data) {
+  (void)data;
+  tls_has_error = true;
+  snprintf(tls_mlx_error, sizeof(tls_mlx_error), "%s", msg ? msg : "Unknown MLX error");
+}
+
+napi_value ThrowMLXError(napi_env env, const char *code, const char *msg) {
+  napi_value code_val, msg_val, err;
+  napi_create_string_utf8(env, code ? code : "MLX_ERR_EVAL_FAILED", NAPI_AUTO_LENGTH, &code_val);
+  napi_create_string_utf8(env, msg ? msg : "Unknown MLX error", NAPI_AUTO_LENGTH, &msg_val);
+  napi_create_error(env, code_val, msg_val, &err);
+  napi_throw(env, err);
+  return NULL;
+}
+
+bool CheckMLXStatus(napi_env env, int status, const char *fallback_code) {
+  if (status != 0 || tls_has_error) {
+    const char *msg = tls_mlx_error[0] != '\0' ? tls_mlx_error : "MLX native operation failed";
+    ThrowMLXError(env, fallback_code, msg);
+    ResetMLXError();
+    return false;
+  }
+  return true;
+}
+
+static void InitMetalRuntimeOnce(void) {
+  Dl_info dl_info;
+  if (dladdr((void *)InitMetalRuntimeOnce, &dl_info) && dl_info.dli_fname != NULL) {
+    char *fname_copy = strdup(dl_info.dli_fname);
+    if (fname_copy != NULL) {
+      const char *dir = dirname(fname_copy);
+      char metallib_path[PATH_MAX];
+      int written = snprintf(metallib_path, sizeof(metallib_path), "%s/default.metallib", dir);
+      if (written > 0 && (size_t)written < sizeof(metallib_path)) {
+        mlx_metal_set_metallib_path(metallib_path);
+      }
+      free(fname_copy);
+    }
+  }
+
+  size_t initial_limit = 0;
+  size_t dummy = 0;
+  if (mlx_set_cache_limit(&initial_limit, SIZE_MAX) == 0) {
+    mlx_set_cache_limit(&dummy, initial_limit);
+    g_cache_limit = initial_limit;
+  }
+
+  mlx_device gpu_dev = mlx_device_new_type(MLX_GPU, 0);
+  g_gpu_stream = mlx_stream_new_thread_unsafe(gpu_dev);
+  mlx_set_default_stream(g_gpu_stream);
+  mlx_device_free(gpu_dev);
+
+  mlx_device cpu_dev = mlx_device_new_type(MLX_CPU, 0);
+  g_cpu_stream = mlx_stream_new_thread_unsafe(cpu_dev);
+  mlx_device_free(cpu_dev);
+}
+
+bool EnsureMetalReady(napi_env env) {
+  if (!mlx_bridge_has_metal_device()) {
+    ThrowMLXError(
+      env,
+      "MLX_ERR_NO_METAL_DEVICE",
+      "No Apple Silicon Metal GPU device is accessible in the current environment"
+    );
+    return false;
+  }
+  pthread_once(&g_metal_once, InitMetalRuntimeOnce);
+  ResetMLXError();
+  return true;
+}
+
+bool DestroyArrayResource(napi_env env, ArrayResource *res) {
+  if (res != NULL && res->alive) {
+    if (res->arr.ctx != NULL) {
+      mlx_array_free(res->arr);
+      res->arr.ctx = NULL;
+    }
+    res->alive = false;
+    if (res->tracked_bytes > 0) {
+      int64_t adjusted = 0;
+      napi_adjust_external_memory(env, -res->tracked_bytes, &adjusted);
+      res->tracked_bytes = 0;
+    }
+    return true;
+  }
+  return false;
+}
+
+static void GC_FinalizeArrayResource(napi_env env, void *finalize_data, void *finalize_hint) {
+  (void)finalize_hint;
+  ArrayResource *res = (ArrayResource *)finalize_data;
+  DestroyArrayResource(env, res);
+  free(res);
+}
+
+napi_value WrapMLXArray(napi_env env, mlx_array arr) {
+  if (arr.ctx == NULL || tls_has_error) {
+    const char *msg = tls_mlx_error[0] != '\0' ? tls_mlx_error : "Failed to construct MLX array";
+    if (arr.ctx != NULL) mlx_array_free(arr);
+    ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", msg);
+    ResetMLXError();
+    return NULL;
+  }
+
+  size_t nbytes = mlx_array_nbytes(arr);
+  ArrayResource *res = (ArrayResource *)malloc(sizeof(ArrayResource));
+  if (res == NULL) {
+    mlx_array_free(arr);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating ArrayResource");
+  }
+
+  res->magic = ARRAY_RESOURCE_MAGIC;
+  res->arr = arr;
+  res->alive = true;
+  res->tracked_bytes = (int64_t)nbytes;
+
+  if (res->tracked_bytes > 0) {
+    int64_t adjusted = 0;
+    napi_adjust_external_memory(env, res->tracked_bytes, &adjusted);
+  }
+
+  napi_value ext;
+  if (napi_create_external(env, res, GC_FinalizeArrayResource, NULL, &ext) != napi_ok) {
+    DestroyArrayResource(env, res);
+    free(res);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to create N-API external handle");
+  }
+  return ext;
+}
+
+bool ExtractMLXArray(napi_env env, napi_value val, mlx_array *out) {
+  napi_valuetype type;
+  if (napi_typeof(env, val, &type) != napi_ok || type != napi_external) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native MLXArray resource handle");
+    return false;
+  }
+
+  ArrayResource *res = NULL;
+  if (napi_get_value_external(env, val, (void **)&res) != napi_ok ||
+      res == NULL ||
+      res->magic != ARRAY_RESOURCE_MAGIC) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native MLXArray resource handle");
+    return false;
+  }
+
+  if (!res->alive || res->arr.ctx == NULL) {
+    ThrowMLXError(env, "MLX_ERR_DISPOSED", "Cannot operate on a disposed MLXArray");
+    return false;
+  }
+
+  *out = res->arr;
+  return true;
+}
+
+bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args) {
+  size_t argc = expected;
+  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < expected) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to native driver");
+    return false;
+  }
+  return true;
+}
+
+static bool IsSupportedDtypeCode(int32_t code, mlx_dtype *out_dtype) {
+  switch (code) {
+    case MLX_BOOL:
+    case MLX_UINT8:
+    case MLX_UINT16:
+    case MLX_UINT32:
+    case MLX_INT8:
+    case MLX_INT16:
+    case MLX_INT32:
+    case MLX_INT64:
+    case MLX_FLOAT16:
+    case MLX_FLOAT32:
+    case MLX_BFLOAT16:
+      *out_dtype = (mlx_dtype)code;
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool ExtractDtypeArg(napi_env env, napi_value val, mlx_dtype *out_dtype) {
+  int32_t code = -1;
+  if (napi_get_value_int32(env, val, &code) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_DTYPE", "Expected integer dtype enum code");
+    return false;
+  }
+  if (code == MLX_FLOAT64) {
+    ThrowMLXError(env, "MLX_ERR_FLOAT64_UNSUPPORTED", "Metal GPU does not support float64");
+    return false;
+  }
+  if (!IsSupportedDtypeCode(code, out_dtype)) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_DTYPE", "Unsupported MLX dtype enum code");
+    return false;
+  }
+  return true;
+}
+
+bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr, int *out_ndim, size_t *out_product) {
+  napi_typedarray_type ta_type;
+  size_t len = 0;
+  void *data = NULL;
+  size_t byte_offset = 0;
+  if (napi_get_typedarray_info(env, val, &ta_type, &len, &data, NULL, &byte_offset) != napi_ok ||
+      ta_type != napi_int32_array) {
+    ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape must be passed as an Int32Array");
+    return false;
+  }
+  if (len > (size_t)INT_MAX) {
+    ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Shape rank exceeds INT_MAX");
+    return false;
+  }
+
+  const int *dims = len > 0 ? (const int *)((const char *)data + byte_offset) : NULL;
+  size_t prod = 1;
+  for (size_t i = 0; i < len; i++) {
+    if (dims[i] < 0) {
+      ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape dimensions must be non-negative");
+      return false;
+    }
+    if (dims[i] > 0 && prod > SIZE_MAX / (size_t)dims[i]) {
+      ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "Tensor shape element count overflows size_t");
+      return false;
+    }
+    prod *= (size_t)dims[i];
+  }
+
+  *out_ptr = dims;
+  *out_ndim = (int)len;
+  if (out_product != NULL) *out_product = prod;
+  return true;
+}
+
+bool ExtractRawInt32Array(napi_env env, napi_value val, const int **out_ptr, size_t *out_len) {
+  napi_typedarray_type ta_type;
+  size_t len = 0;
+  void *data = NULL;
+  size_t byte_offset = 0;
+  if (napi_get_typedarray_info(env, val, &ta_type, &len, &data, NULL, &byte_offset) != napi_ok ||
+      ta_type != napi_int32_array) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Expected an Int32Array argument");
+    return false;
+  }
+  *out_ptr = len > 0 ? (const int *)((const char *)data + byte_offset) : NULL;
+  *out_len = len;
+  return true;
+}
+
+napi_value WrapVectorArrayToJS(napi_env env, mlx_vector_array vec) {
+  size_t count = mlx_vector_array_size(vec);
+  napi_value js_arr;
+  napi_create_array_with_length(env, count, &js_arr);
+
+  for (size_t i = 0; i < count; i++) {
+    mlx_array item = mlx_array_new();
+    if (mlx_vector_array_get(&item, vec, i) != 0 || item.ctx == NULL) {
+      mlx_vector_array_free(vec);
+      return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to extract element from MLX array vector");
+    }
+    napi_value wrapped = WrapMLXArray(env, item);
+    if (wrapped == NULL) {
+      mlx_vector_array_free(vec);
+      return NULL;
+    }
+    napi_set_element(env, js_arr, (uint32_t)i, wrapped);
+  }
+
+  mlx_vector_array_free(vec);
+  return js_arr;
+}
+
+bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array *out_vec, uint32_t *out_len) {
+  bool is_arr = false;
+  if (napi_is_array(env, js_arr, &is_arr) != napi_ok || !is_arr) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Expected an array of MLXArray handles");
+    return false;
+  }
+
+  uint32_t len = 0;
+  napi_get_array_length(env, js_arr, &len);
+  *out_len = len;
+  if (len == 0) {
+    *out_vec = (mlx_vector_array){ NULL };
+    return true;
+  }
+
+  mlx_vector_array vec = mlx_vector_array_new();
+  for (uint32_t i = 0; i < len; i++) {
+    napi_value elem;
+    napi_get_element(env, js_arr, i, &elem);
+    mlx_array arr;
+    if (!ExtractMLXArray(env, elem, &arr)) {
+      mlx_vector_array_free(vec);
+      return false;
+    }
+    if (mlx_vector_array_append_value(vec, arr) != 0) {
+      mlx_vector_array_free(vec);
+      ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to append MLXArray handle to evaluation vector");
+      return false;
+    }
+  }
+
+  *out_vec = vec;
+  return true;
+}
+
+napi_value CastAndWrapIfNeeded(napi_env env, mlx_array arr, mlx_dtype target_dtype) {
+  if (arr.ctx == NULL || tls_has_error) {
+    return WrapMLXArray(env, arr);
+  }
+  if (mlx_array_dtype(arr) == target_dtype) {
+    return WrapMLXArray(env, arr);
+  }
+  mlx_array casted = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_astype(&casted, arr, target_dtype, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  mlx_array_free(arr);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
+    if (casted.ctx != NULL) mlx_array_free(casted);
+    return NULL;
+  }
+  return WrapMLXArray(env, casted);
+}
+
+int EvalVectorSafe(const mlx_vector_array vec, char *err_buf, size_t err_buf_len) {
+  ResetMLXError();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_async_eval(vec);
+  bool had_err = tls_has_error;
+  if (status != 0 || had_err) {
+    if (err_buf != NULL && err_buf_len > 0) {
+      snprintf(err_buf, err_buf_len, "%s", tls_mlx_error[0] != '\0' ? tls_mlx_error : "MLX evaluation failed");
+    }
+    ResetMLXError();
+    pthread_mutex_unlock(&g_eval_mutex);
+    return status != 0 ? status : 1;
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  size_t count = mlx_vector_array_size(vec);
+  for (size_t i = 0; i < count; i++) {
+    mlx_array item = mlx_array_new();
+    if (mlx_vector_array_get(&item, vec, i) == 0 && item.ctx != NULL) {
+      int ws = _mlx_array_wait(item);
+      mlx_array_free(item);
+      if (ws != 0 || tls_has_error) {
+        if (err_buf != NULL && err_buf_len > 0) {
+          snprintf(err_buf, err_buf_len, "%s", tls_mlx_error[0] != '\0' ? tls_mlx_error : "MLX GPU wait failed");
+        }
+        ResetMLXError();
+        return ws != 0 ? ws : 1;
+      }
+    }
+  }
+  return 0;
+}
+
+int EvalSingleSafe(mlx_array arr, char *err_buf, size_t err_buf_len) {
+  mlx_vector_array vec = mlx_vector_array_new_value(arr);
+  int status = EvalVectorSafe(vec, err_buf, err_buf_len);
+  mlx_vector_array_free(vec);
+  return status;
+}
+
+void SetObjectDouble(napi_env env, napi_value obj, const char *key, double val) {
+  napi_value v;
+  napi_create_double(env, val, &v);
+  napi_set_named_property(env, obj, key, v);
+}
+
+void SetObjectString(napi_env env, napi_value obj, const char *key, const char *val) {
+  napi_value v;
+  napi_create_string_utf8(env, val ? val : "", NAPI_AUTO_LENGTH, &v);
+  napi_set_named_property(env, obj, key, v);
+}

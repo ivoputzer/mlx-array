@@ -1,0 +1,72 @@
+#ifndef MLX_ARRAY_BRIDGE_H
+#define MLX_ARRAY_BRIDGE_H
+
+#include <node_api.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mlx/c/mlx.h"
+
+extern bool mlx_bridge_has_metal_device(void);
+
+#define ARRAY_RESOURCE_MAGIC 0x4D4C5841u
+
+typedef struct {
+  uint32_t magic;
+  mlx_array arr;
+  bool alive;
+  int64_t tracked_bytes;
+} ArrayResource;
+
+extern _Thread_local char tls_mlx_error[1024];
+extern _Thread_local bool tls_has_error;
+
+extern pthread_mutex_t g_eval_mutex;
+extern size_t g_cache_limit;
+extern mlx_stream g_gpu_stream;
+extern mlx_stream g_cpu_stream;
+
+void Bridge_OnMLXError(const char *msg, void *data);
+
+static inline void ResetMLXError(void) {
+  tls_has_error = false;
+  tls_mlx_error[0] = '\0';
+}
+
+napi_value ThrowMLXError(napi_env env, const char *code, const char *msg);
+bool CheckMLXStatus(napi_env env, int status, const char *fallback_code);
+bool EnsureMetalReady(napi_env env);
+
+bool DestroyArrayResource(napi_env env, ArrayResource *res);
+napi_value WrapMLXArray(napi_env env, mlx_array arr);
+bool ExtractMLXArray(napi_env env, napi_value val, mlx_array *out);
+napi_value WrapVectorArrayToJS(napi_env env, mlx_vector_array vec);
+bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array *out_vec, uint32_t *out_len);
+
+bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args);
+bool ExtractDtypeArg(napi_env env, napi_value val, mlx_dtype *out_dtype);
+bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr, int *out_ndim, size_t *out_product);
+bool ExtractRawInt32Array(napi_env env, napi_value val, const int **out_ptr, size_t *out_len);
+
+napi_value CastAndWrapIfNeeded(napi_env env, mlx_array arr, mlx_dtype target_dtype);
+int EvalVectorSafe(const mlx_vector_array vec, char *err_buf, size_t err_buf_len);
+int EvalSingleSafe(mlx_array arr, char *err_buf, size_t err_buf_len);
+
+void SetObjectDouble(napi_env env, napi_value obj, const char *key, double val);
+void SetObjectString(napi_env env, napi_value obj, const char *key, const char *val);
+
+#define MLX_METHOD(name, fn) \
+  { name, NULL, fn, NULL, NULL, NULL, (napi_property_attributes)(napi_writable | napi_enumerable | napi_configurable), NULL }
+
+napi_status RegisterFastQuantExports(napi_env env, napi_value exports);
+napi_status RegisterRandomExports(napi_env env, napi_value exports);
+napi_status RegisterFftConvExports(napi_env env, napi_value exports);
+napi_status RegisterLinalgSortExports(napi_env env, napi_value exports);
+
+#endif

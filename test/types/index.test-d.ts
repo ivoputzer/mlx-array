@@ -8,6 +8,7 @@ import {
   DType,
   SafetensorsBundle,
   tidy,
+  asyncTidy,
   keep,
   array,
   scalar,
@@ -109,6 +110,16 @@ async function verifyTypes (): Promise<void> {
 
   evalSync(a, probs)
   await evalAsync([a, probs], { signal: new AbortController().signal })
+
+  using asyncProbs: MLXArray = await asyncTidy(async () => {
+    const tmp = add(a, c)
+    await evalAsync(tmp)
+    return softmax(tmp, { axis: -1 })
+  })
+  const asyncBundle: { score: MLXArray } = await asyncTidy(async () => ({
+    score: sum(asyncProbs)
+  }))
+  asyncBundle.score.dispose()
 
   using reshaped: MLXArray = reshape(a, [-1, 2])
   using sliced: MLXArray = slice(a, [0, 0], [2, 2], [1, 1])

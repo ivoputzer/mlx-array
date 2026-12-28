@@ -7,7 +7,10 @@ import {
   MLXArray,
   MLXError,
   ERR_CODES,
+  SafetensorsBundle,
   tidy,
+  asyncTidy,
+  evalAsync,
   keep,
   zeros,
   ones
@@ -66,6 +69,10 @@ function installMockArrayDriver () {
   mock.method(driver, 'arrayNbytes', h => getEntry(h).nbytes)
   mock.method(driver, 'zeros', (shape, code) => makeHandle(shape, code))
   mock.method(driver, 'ones', (shape, code) => makeHandle(shape, code))
+  mock.method(driver, 'evalAsync', (handles, cb) => {
+    for (const h of handles) getEntry(h)
+    setImmediate(() => cb(null))
+  })
 
   return { store, freeSpy }
 }
@@ -243,5 +250,119 @@ describe('MLXResource, MLXArray lifecycle & tidy() scoping (mocked driver)', () 
     )
     assert.equal(createdInAsync.available, false)
     assert.equal(freeSpy.mock.callCount(), 2)
+  })
+
+  it('isolates concurrent interleaved asyncTidy() scopes across await evalAsync() boundaries via AsyncLocalStorage', async () => {
+    installMockArrayDriver()
+
+    const gateA = Promise.withResolvers()
+    const gateB = Promise.withResolvers()
+    let aStep1, aStep2, bStep1, bStep2
+
+    const taskA = asyncTidy(async () => {
+      aStep1 = zeros([4])
+      await evalAsync(aStep1)
+      await gateA.promise
+      aStep2 = ones([4])
+      await evalAsync(aStep2)
+      return zeros([2])
+    })
+
+    const taskB = asyncTidy(async () => {
+      bStep1 = ones([8])
+      await evalAsync(bStep1)
+      // Finish taskA while taskB is still suspended mid-scope!
+      gateA.resolve()
+      const resA = await taskA
+      assert.equal(resA.available, true)
+      assert.equal(aStep1.available, false)
+      assert.equal(aStep2.available, false)
+      // taskB's intermediate MUST still be alive while taskB is suspended!
+      assert.equal(bStep1.available, true)
+
+      await gateB.promise
+      bStep2 = zeros([8])
+      await evalAsync(bStep2)
+      return { outB: ones([3]), forwardedA: resA }
+    })
+
+    // Unrelated top-level allocation while both asyncTidy tasks are in flight must NOT be captured!
+    const topLevelUnscoped = zeros([16])
+    gateB.resolve()
+
+    const { outB, forwardedA } = await taskB
+
+    assert.equal(topLevelUnscoped.available, true)
+    assert.equal(bStep1.available, false)
+    assert.equal(bStep2.available, false)
+    assert.equal(outB.available, true)
+    assert.equal(forwardedA.available, true)
+
+    topLevelUnscoped.dispose()
+    outB.dispose()
+    forwardedA.dispose()
+  })
+
+  it('supports nested tidy(), nested concurrent asyncTidy(), keep(), SafetensorsBundle escaping, and rejection cleanup', async () => {
+    installMockArrayDriver()
+
+    let keptInAsync, syncInnerTemp, child1Temp, child2Temp, child1Escaped, child2Escaped
+
+    const bundleOut = await asyncTidy(async () => {
+      keptInAsync = keep(zeros([2]))
+
+      const syncRes = tidy(() => {
+        syncInnerTemp = ones([5])
+        return zeros([5])
+      })
+      assert.equal(syncInnerTemp.available, false)
+      assert.equal(syncRes.available, true)
+
+      ;[child1Escaped, child2Escaped] = await Promise.all([
+        asyncTidy(async () => {
+          child1Temp = zeros([3])
+          await evalAsync(child1Temp)
+          return ones([3])
+        }),
+        asyncTidy(async () => {
+          child2Temp = ones([3])
+          await evalAsync(child2Temp)
+          return zeros([3])
+        })
+      ])
+
+      assert.equal(child1Temp.available, false)
+      assert.equal(child2Temp.available, false)
+      // child1Escaped and child2Escaped were promoted to outer asyncTidy scope;
+      // returning only child1Escaped inside SafetensorsBundle must dispose syncRes and child2Escaped!
+      return new SafetensorsBundle({ w: child1Escaped }, { stage: 'test' })
+    })
+
+    assert.equal(keptInAsync.available, true)
+    assert.equal(child1Escaped.available, true)
+    assert.equal(child2Escaped.available, false)
+    assert.equal(bundleOut.available, true)
+
+    keptInAsync.dispose()
+    bundleOut.dispose()
+
+    // Rejection after await must dispose all non-kept tensors created before and after await
+    let beforeReject, afterAwaitBeforeReject
+    await assert.rejects(
+      () => asyncTidy(async () => {
+        beforeReject = zeros([4])
+        await evalAsync(beforeReject)
+        afterAwaitBeforeReject = ones([4])
+        throw new Error('async failure')
+      }),
+      /async failure/
+    )
+    assert.equal(beforeReject.available, false)
+    assert.equal(afterAwaitBeforeReject.available, false)
+
+    await assert.rejects(
+      () => asyncTidy('not-a-fn'),
+      err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG
+    )
   })
 })
