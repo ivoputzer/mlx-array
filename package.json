@@ -70,6 +70,7 @@
     "typecheck": "npx --yes --package=typescript tsc --noEmit -p test/types/tsconfig.json",
     "test:unit": "node --test \"test/unit/**/*.test.js\"",
     "test:native": "node --test \"test/native/**/*.test.js\"",
+    "test:parity": "node --test test/parity/differential.test.js",
     "test": "node --test --experimental-test-coverage --test-coverage-lines=100 --test-coverage-functions=100 --test-coverage-branches=100 --test-coverage-include=\"index.js\" --test-coverage-include=\"driver.js\" --test-coverage-include=\"lib/**/*.js\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info \"test/unit/**/*.test.js\" \"test/native/**/*.test.js\"",
     "fuzz": "yieldx test/fuzz -m \"\\.fuzz\\.js$\"",
     "bench": "node test/bench/matmul-cosine.bench.js"
