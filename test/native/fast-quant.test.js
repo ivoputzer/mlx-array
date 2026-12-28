@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  MLXError,
+  ERR_CODES,
   isMetalAvailable,
   memorySnapshot,
   clearCache,
@@ -13,6 +15,9 @@ import {
   reshape,
   transpose,
   broadcastTo,
+  stack,
+  take,
+  sum,
   add,
   sub,
   mul,
@@ -37,12 +42,14 @@ import {
   fastLayerNorm,
   fastRope,
   fastScaledDotProductAttention,
-  groupNorm
+  groupNorm,
+  fastMetalKernel
 } from '../../lib/fast.js'
 import {
   quantize,
   dequantize,
-  quantizedMatmul
+  quantizedMatmul,
+  gatherQmm
 } from '../../lib/quant.js'
 
 function assertAllClose (actual, expected, atol = 1e-5, label = '') {
@@ -637,5 +644,285 @@ describe('native Metal fused Transformer kernels, activations & affine quantizat
       q6.scales.dispose()
       q6.biases.dispose()
     }
+  })
+
+  it('executes top-2 token-routed 4-bit MoE gatherQmm (unsorted & sortedIndices: true) matching per-expert quantizedMatmul with 0 B leak', () => {
+    const numExperts = 4
+    const numTokens = 6
+    const topK = 2
+    const inDim = 128
+    const outDim = 64
+
+    // Quantize 4 distinct expert matrices [outDim, inDim] into stacked [numExperts, outDim, packedIn]
+    const qExperts = []
+    for (let e = 0; e < numExperts; e++) {
+      using wFloat = makeDeterministicWeights(outDim, inDim, e * 997)
+      qExperts.push(quantize(wFloat, { groupSize: 64, bits: 4, mode: 'affine' }))
+    }
+
+    try {
+      using stackedW = stack(qExperts.map(q => q.weights), { axis: 0 })
+      using stackedS = stack(qExperts.map(q => q.scales), { axis: 0 })
+      using stackedB = stack(qExperts.map(q => q.biases), { axis: 0 })
+
+      const xRaw = Float32Array.from({ length: numTokens * inDim }, (_, i) => Math.sin(i * 0.071) * 0.6)
+      using x2d = array(xRaw, [numTokens, inDim], { dtype: 'float32' })
+      // Shape [numTokens, 1, 1, inDim] broadcasts against rhsIndices [numTokens, topK] -> [numTokens, topK, 1, outDim]
+      using xRoutedInput = reshape(x2d, [numTokens, 1, 1, inDim])
+
+      const routingTable = [
+        [2, 0],
+        [3, 1],
+        [0, 3],
+        [1, 2],
+        [3, 0],
+        [2, 1]
+      ]
+      using rhsIndices = array(routingTable, { dtype: 'uint32' })
+      using gateScores = softmax(
+        array([
+          [1.2, 0.4],
+          [0.9, 0.8],
+          [2.0, 0.1],
+          [0.5, 0.5],
+          [1.5, -0.3],
+          [0.7, 0.2]
+        ], { dtype: 'float32' }),
+        { axis: -1 }
+      )
+
+      // 1. Unsorted top-2 routed MoE forward pass via gatherQmm
+      using moeExpertOuts = gatherQmm(xRoutedInput, stackedW, stackedS, stackedB, {
+        rhsIndices,
+        groupSize: 64,
+        bits: 4
+      })
+      assert.deepEqual(moeExpertOuts.shape, [numTokens, topK, 1, outDim])
+
+      using moeCombined = tidy(() => {
+        const squeezed = reshape(moeExpertOuts, [numTokens, topK, outDim])
+        const gates = reshape(gateScores, [numTokens, topK, 1])
+        return sum(mul(squeezed, gates), { axis: 1 })
+      })
+      assert.deepEqual(moeCombined.shape, [numTokens, outDim])
+
+      // Reference: run per-(token, slot) quantizedMatmul against the individual expert
+      const gateFlat = gateScores.toTypedArray()
+      const refCombined = new Float32Array(numTokens * outDim)
+      for (let t = 0; t < numTokens; t++) {
+        using xTok = take(x2d, [t], { axis: 0 }) // [1, inDim]
+        for (let k = 0; k < topK; k++) {
+          const expId = routingTable[t][k]
+          const qExp = qExperts[expId]
+          using refSlot = quantizedMatmul(xTok, qExp.weights, qExp.scales, qExp.biases, {
+            groupSize: 64,
+            bits: 4
+          })
+          const slotVals = refSlot.toTypedArray()
+          const g = gateFlat[t * topK + k]
+          for (let d = 0; d < outDim; d++) {
+            refCombined[t * outDim + d] += g * slotVals[d]
+          }
+        }
+      }
+      assertAllClose(Array.from(moeCombined.toTypedArray()), Array.from(refCombined), 1e-4, 'top-2 MoE gatherQmm parity')
+
+      // 2. Pre-sorted expert batch mode (sortedIndices: true) parity
+      const pairs = []
+      for (let t = 0; t < numTokens; t++) {
+        for (let k = 0; k < topK; k++) {
+          pairs.push({ token: t, slot: k, expert: routingTable[t][k] })
+        }
+      }
+      pairs.sort((a, b) => a.expert - b.expert || a.token - b.token)
+
+      using sortedTokenIds = array(pairs.map(p => p.token), { dtype: 'int32' })
+      using sortedExpertIds = array(pairs.map(p => p.expert), { dtype: 'uint32' })
+      using xSorted = reshape(take(x2d, sortedTokenIds, { axis: 0 }), [pairs.length, 1, inDim])
+
+      using sortedOut = gatherQmm(xSorted, stackedW, stackedS, stackedB, {
+        rhsIndices: sortedExpertIds,
+        groupSize: 64,
+        bits: 4,
+        sortedIndices: true
+      })
+      using unsortedSameOrder = gatherQmm(xSorted, stackedW, stackedS, stackedB, {
+        rhsIndices: sortedExpertIds,
+        groupSize: 64,
+        bits: 4,
+        sortedIndices: false
+      })
+      assert.deepEqual(sortedOut.shape, [pairs.length, 1, outDim])
+      assertAllClose(
+        Array.from(sortedOut.toTypedArray()),
+        Array.from(unsortedSameOrder.toTypedArray()),
+        1e-4,
+        'gatherQmm sortedIndices: true vs unsorted parity'
+      )
+
+      // 3. 0 B Unified Memory leak across 100 tidy() MoE steps
+      evalSync(xRoutedInput, stackedW, stackedS, stackedB, rhsIndices, gateScores)
+      clearCache()
+      const baseActive = memorySnapshot().active
+      for (let step = 0; step < 100; step++) {
+        tidy(() => {
+          const routed = gatherQmm(xRoutedInput, stackedW, stackedS, stackedB, {
+            rhsIndices,
+            groupSize: 64,
+            bits: 4
+          })
+          const out = sum(
+            mul(reshape(routed, [numTokens, topK, outDim]), reshape(gateScores, [numTokens, topK, 1])),
+            { axis: 1 }
+          )
+          evalSync(out)
+        })
+      }
+      clearCache()
+      assert.equal(memorySnapshot().active - baseActive, 0, 'Expected 0 B active memory delta over 100 MoE steps')
+    } finally {
+      for (const q of qExperts) {
+        q.weights.dispose()
+        q.scales.dispose()
+        q.biases.dispose()
+      }
+    }
+  })
+
+  it('compiles & executes custom Apple Metal Shading Language kernels (templated, atomicOutputs, bad-MSL trap, and 0 B leak)', () => {
+    const N = 256
+    using gate = array(Float32Array.from({ length: N }, (_, i) => Math.sin(i * 0.05) * 2.0), [N])
+    using up = array(Float32Array.from({ length: N }, (_, i) => Math.cos(i * 0.03) * 1.5), [N])
+    using res = array(Float32Array.from({ length: N }, (_, i) => (i - 128) * 0.01), [N])
+
+    // 1. Reusable templated fused SwiGLU + residual kernel (`silu(gate) * up + res`) in float32 & float16
+    using swigluResKernel = fastMetalKernel({
+      name: 'fused_swiglu_residual',
+      inputNames: ['gate', 'up', 'res'],
+      outputNames: ['out'],
+      header: `
+        inline float fast_silu_f32(float x) {
+          return x / (1.0f + metal::exp(-x));
+        }
+      `,
+      source: `
+        uint idx = thread_position_in_grid.x;
+        if (idx < N_ELEMS) {
+          float g = static_cast<float>(gate[idx]);
+          float u = static_cast<float>(up[idx]);
+          float r = static_cast<float>(res[idx]);
+          float val = USE_SILU ? (fast_silu_f32(g) * u + r) : (g * u + r);
+          out[idx] = static_cast<T>(val);
+        }
+      `
+    })
+
+    using refF32 = tidy(() => add(mul(silu(gate), up), res))
+    const [customF32] = swigluResKernel.execute([gate, up, res], {
+      outputShapes: [[N]],
+      outputDtypes: ['float32'],
+      grid: [N, 1, 1],
+      threadgroup: [64, 1, 1],
+      templateArgs: { T: 'float32', N_ELEMS: N, USE_SILU: true }
+    })
+    try {
+      assertAllClose(Array.from(customF32.toTypedArray()), Array.from(refF32.toTypedArray()), 1e-5, 'custom MSL float32 parity')
+    } finally {
+      customF32.dispose()
+    }
+
+    using gate16 = gate.astype('float16')
+    using up16 = up.astype('float16')
+    using res16 = res.astype('float16')
+    const [customF16] = swigluResKernel.execute([gate16, up16, res16], {
+      outputShapes: [[N]],
+      outputDtypes: ['float16'],
+      grid: N,
+      threadgroup: 64,
+      templateArgs: [['T', 'float16'], ['N_ELEMS', N], ['USE_SILU', true]]
+    })
+    try {
+      assert.equal(customF16.dtype, 'float16')
+      assertAllClose(Array.from(customF16.toFloat32Array()), Array.from(refF32.toTypedArray()), 5e-3, 'custom MSL float16 parity')
+    } finally {
+      customF16.dispose()
+    }
+
+    // 2. atomicOutputs: true + initValue: 0 parallel histogram kernel
+    const numBins = 8
+    const binsRaw = Uint32Array.from({ length: 128 }, (_, i) => (i * 3 + 1) % numBins)
+    const expectedHist = new Uint32Array(numBins)
+    for (const b of binsRaw) expectedHist[b]++
+
+    using binsTensor = array(binsRaw, [binsRaw.length])
+    using histKernel = fastMetalKernel({
+      name: 'atomic_histogram_u32',
+      inputNames: ['bins'],
+      outputNames: ['counts'],
+      atomicOutputs: true,
+      source: `
+        uint idx = thread_position_in_grid.x;
+        if (idx < N_ITEMS) {
+          uint b = bins[idx];
+          atomic_fetch_add_explicit(&counts[b], 1u, memory_order_relaxed);
+        }
+      `
+    })
+
+    const [histOut] = histKernel.execute([binsTensor], {
+      outputShapes: [[numBins]],
+      outputDtypes: ['uint32'],
+      grid: [128, 1, 1],
+      threadgroup: [32, 1, 1],
+      templateArgs: { N_ITEMS: 128 },
+      initValue: 0
+    })
+    try {
+      assert.deepEqual(Array.from(histOut.toTypedArray()), Array.from(expectedHist))
+    } finally {
+      histOut.dispose()
+    }
+
+    // 3. Invalid MSL shader string must trap cleanly via Bridge_OnMLXError into MLXError without crashing Node!
+    using brokenKernel = fastMetalKernel({
+      name: 'intentionally_broken_msl',
+      inputNames: ['x'],
+      outputNames: ['y'],
+      source: 'uint idx = thread_position_in_grid.x; y[idx] = unknown_msl_intrinsic(@@@);'
+    })
+    assert.throws(
+      () => {
+        tidy(() => {
+          const [badOut] = brokenKernel.execute([gate], {
+            outputShapes: [[N]],
+            outputDtypes: ['float32'],
+            grid: [N, 1, 1],
+            threadgroup: [64, 1, 1]
+          })
+          evalSync(badOut)
+        })
+      },
+      err => err instanceof MLXError && err.code === ERR_CODES.EVAL_FAILED
+    )
+
+    // Subsequent GPU operations must continue cleanly after a trapped JIT compile error, with 0 B memory leak!
+    evalSync(gate, up, res)
+    clearCache()
+    const baselineActive = memorySnapshot().active
+    for (let step = 0; step < 100; step++) {
+      tidy(() => {
+        const [out] = swigluResKernel.execute([gate, up, res], {
+          outputShapes: [[N]],
+          outputDtypes: ['float32'],
+          grid: [N, 1, 1],
+          threadgroup: [64, 1, 1],
+          templateArgs: { T: 'float32', N_ELEMS: N, USE_SILU: true }
+        })
+        evalSync(out)
+      })
+    }
+    assert.equal(swigluResKernel.available, true, 'reusable kernel must stay alive across 100 tidy() calls')
+    clearCache()
+    assert.equal(memorySnapshot().active - baselineActive, 0, 'Expected 0 B active memory delta over 100 custom kernel steps')
   })
 })

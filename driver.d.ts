@@ -16,6 +16,11 @@ export interface RawMemorySnapshot {
 }
 
 export type NativeArrayHandle = object
+export type NativeMetalKernelHandle = object
+export type RawMetalTemplateArgTuple =
+  | [string, 0, number]
+  | [string, 1, number]
+  | [string, 2, boolean]
 
 export interface RawTopKResult {
   values: NativeArrayHandle
@@ -260,6 +265,27 @@ export interface MLXDriver {
     maskMode: '' | 'causal' | 'array',
     mask: NativeArrayHandle | null
   ): NativeArrayHandle
+  fastMetalKernelNew (
+    name: string,
+    inputNames: string[],
+    outputNames: string[],
+    source: string,
+    header: string,
+    ensureRowContiguous: boolean,
+    atomicOutputs: boolean
+  ): NativeMetalKernelHandle
+  freeMetalKernel (handle: NativeMetalKernelHandle): boolean
+  fastMetalKernelApply (
+    kernel: NativeMetalKernelHandle,
+    inputs: NativeArrayHandle[],
+    outputShapes: Int32Array[],
+    outputDtypeCodes: Int32Array,
+    grid: Int32Array,
+    threadgroup: Int32Array,
+    templateArgs: RawMetalTemplateArgTuple[],
+    initValue: number | null,
+    verbose: boolean
+  ): NativeArrayHandle[]
   quantize (
     w: NativeArrayHandle,
     groupSize: number,
@@ -284,6 +310,20 @@ export interface MLXDriver {
     groupSize: number,
     bits: number,
     mode: string
+  ): NativeArrayHandle
+  gatherQmm (
+    x: NativeArrayHandle,
+    w: NativeArrayHandle,
+    scales: NativeArrayHandle,
+    biases: NativeArrayHandle | null,
+    lhsIndices: NativeArrayHandle | null,
+    rhsIndices: NativeArrayHandle | null,
+    transpose: boolean,
+    groupSize: number,
+    bits: number,
+    mode: string,
+    globalScale: NativeArrayHandle | null,
+    sortedIndices: boolean
   ): NativeArrayHandle
 
   randomSeed (seed: bigint | number): void

@@ -23,12 +23,15 @@ import {
   fastLayerNorm,
   fastRope,
   fastScaledDotProductAttention,
-  groupNorm
+  groupNorm,
+  MLXMetalKernel,
+  fastMetalKernel
 } from '../../lib/fast.js'
 import {
   quantize,
   dequantize,
-  quantizedMatmul
+  quantizedMatmul,
+  gatherQmm
 } from '../../lib/quant.js'
 
 function installFastQuantMock () {
@@ -222,7 +225,104 @@ function installFastQuantMock () {
     return make(outShape, xE.dtypeCode)
   })
 
-  return { handles, calls, countAlive, countAliveScalars }
+  mock.method(driver, 'gatherQmm', (
+    xH, wH, sH, bH, lhsH, rhsH, transpose, groupSize, bits, mode, globalScaleH, sortedIndices
+  ) => {
+    const xE = live(xH)
+    const wE = live(wH)
+    live(sH)
+    if (bH !== null) live(bH)
+    const lhsE = lhsH !== null ? live(lhsH) : null
+    const rhsE = rhsH !== null ? live(rhsH) : null
+    if (globalScaleH !== null) live(globalScaleH)
+
+    calls.push({
+      op: 'gatherQmm',
+      hasBiases: bH !== null,
+      hasLhs: lhsH !== null,
+      hasRhs: rhsH !== null,
+      hasGlobalScale: globalScaleH !== null,
+      transpose,
+      groupSize,
+      bits,
+      mode,
+      sortedIndices
+    })
+
+    const outCols = transpose
+      ? wE.shape[wE.shape.length - 2]
+      : (wE.shape[wE.shape.length - 1] * 32) / bits
+
+    if (!lhsE && !rhsE) {
+      const outShape = [...xE.shape]
+      outShape[outShape.length - 1] = outCols
+      return make(outShape, xE.dtypeCode)
+    }
+
+    const batchShape = rhsE ? [...rhsE.shape] : [...lhsE.shape]
+    const outShape = [...batchShape, xE.shape[xE.shape.length - 2], outCols]
+    return make(outShape, xE.dtypeCode)
+  })
+
+  const kernels = new Map()
+  const countAliveKernels = () => [...kernels.values()].filter(k => k.alive).length
+
+  mock.method(driver, 'fastMetalKernelNew', (
+    name, inputNames, outputNames, source, header, ensureRowContiguous, atomicOutputs
+  ) => {
+    const kh = { kernelId: nextId++ }
+    kernels.set(kh, {
+      alive: true,
+      name,
+      inputNames: [...inputNames],
+      outputNames: [...outputNames]
+    })
+    calls.push({
+      op: 'fastMetalKernelNew',
+      name,
+      inputNames: [...inputNames],
+      outputNames: [...outputNames],
+      header,
+      ensureRowContiguous,
+      atomicOutputs
+    })
+    return kh
+  })
+
+  mock.method(driver, 'freeMetalKernel', kh => {
+    const k = kernels.get(kh)
+    if (!k || !k.alive) return false
+    k.alive = false
+    calls.push({ op: 'freeMetalKernel', name: k.name })
+    return true
+  })
+
+  mock.method(driver, 'fastMetalKernelApply', (
+    kh, inputHandles, outputShapes, outputDtypeCodes, grid, threadgroup, templateArgs, initValue, verbose
+  ) => {
+    const k = kernels.get(kh)
+    if (!k || !k.alive) {
+      const err = new Error('Disposed kernel')
+      err.code = 'MLX_ERR_DISPOSED'
+      throw err
+    }
+    for (const h of inputHandles) live(h)
+    calls.push({
+      op: 'fastMetalKernelApply',
+      name: k.name,
+      inCount: inputHandles.length,
+      outputShapes: outputShapes.map(s => Array.from(s)),
+      outputDtypeCodes: Array.from(outputDtypeCodes),
+      grid: Array.from(grid),
+      threadgroup: Array.from(threadgroup),
+      templateArgs,
+      initValue,
+      verbose
+    })
+    return outputShapes.map((s, idx) => make(Array.from(s), outputDtypeCodes[idx]))
+  })
+
+  return { handles, kernels, calls, countAlive, countAliveScalars, countAliveKernels }
 }
 
 describe('fast kernels, activations & affine quantization unit tests (mocked driver)', () => {
@@ -697,5 +797,192 @@ describe('fast kernels, activations & affine quantization unit tests (mocked dri
     assert.throws(() => groupNorm(xNhwc, null, badW, { numGroups: 8 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
     assert.throws(() => groupNorm(xNhwc, null, null, { numGroups: 8, eps: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
     assert.throws(() => groupNorm(xNhwc, null, null, []), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+  })
+
+  it('routes gatherQmm across 4-arg/5-arg forms, index coercions, sortedIndices, and nvfp4 globalScale with full validation', () => {
+    const { calls, countAlive } = installFastQuantMock()
+
+    // 4 experts, outDim = 32, inDim = 64 -> packed Q4_64 weights [4, 32, 8], scales/biases [4, 32, 1]
+    using xTokens = zeros([6, 1, 1, 64], { dtype: 'float16' })
+    using wExp = zeros([4, 32, 8], { dtype: 'uint32' })
+    using sExp = ones([4, 32, 1], { dtype: 'float16' })
+    using bExp = zeros([4, 32, 1], { dtype: 'float16' })
+    using rhsIdxTensor = zeros([6, 2], { dtype: 'uint32' })
+
+    const base = countAlive()
+
+    // 5-arg form with MLXArray rhsIndices
+    using out5 = gatherQmm(xTokens, wExp, sExp, bExp, { rhsIndices: rhsIdxTensor })
+    assert.deepEqual(out5.shape, [6, 2, 1, 32])
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'gatherQmm',
+      hasBiases: true,
+      hasLhs: false,
+      hasRhs: true,
+      hasGlobalScale: false,
+      transpose: true,
+      groupSize: 64,
+      bits: 4,
+      mode: 'affine',
+      sortedIndices: false
+    })
+
+    // 4-arg options form with JS array rhsIndices + TypedArray lhsIndices (temp handles must be cleaned up!)
+    const preTemp = countAlive()
+    const out4 = gatherQmm(zeros([3, 1, 64], { dtype: 'float16' }), wExp, sExp, {
+      biases: bExp,
+      lhsIndices: new Uint32Array([0, 1, 2]),
+      rhsIndices: [2, 0, 3],
+      sortedIndices: true
+    })
+    assert.deepEqual(out4.shape, [3, 1, 32])
+    assert.equal(calls[calls.length - 1].hasLhs, true)
+    assert.equal(calls[calls.length - 1].hasRhs, true)
+    assert.equal(calls[calls.length - 1].sortedIndices, true)
+    out4.dispose()
+    // Only the anonymous zeros([3, 1, 64]) was created outside tidy; verify inside tidy leaves 0 extras:
+    tidy(() => {
+      const xTmp = zeros([4, 1, 64], { dtype: 'float16' })
+      const yTmp = gatherQmm(xTmp, wExp, sExp, bExp, { rhsIndices: [0, 1, 2, 3], sortedIndices: true })
+      assert.deepEqual(yTmp.shape, [4, 1, 32])
+    })
+    assert.equal(countAlive(), preTemp + 1, 'coerced index tensors must not leak')
+
+    // Fallback without indices + nvfp4 with globalScale
+    using outNoIdx = gatherQmm(zeros([2, 64], { dtype: 'float16' }), zeros([32, 8], { dtype: 'uint32' }), ones([32, 1], { dtype: 'float16' }), zeros([32, 1], { dtype: 'float16' }))
+    assert.deepEqual(outNoIdx.shape, [2, 32])
+
+    using nvW = zeros([4, 32, 8], { dtype: 'uint32' }) // 8 * 32 / 4 = 64 cols
+    using nvS = ones([4, 32, 4], { dtype: 'uint8' }) // 64 / 16 = 4 groups
+    using gScale = ones([4], { dtype: 'float32' })
+    using outNv = gatherQmm(zeros([2, 1, 64], { dtype: 'float16' }), nvW, nvS, {
+      mode: 'nvfp4',
+      rhsIndices: [0, 1],
+      globalScale: gScale
+    })
+    assert.deepEqual(outNv.shape, [2, 1, 32])
+    assert.equal(calls[calls.length - 1].hasGlobalScale, true)
+    assert.ok(base > 0)
+
+    // Validation error checks
+    using xInt = zeros([2, 1, 64], { dtype: 'int32' })
+    using x1d = zeros([64], { dtype: 'float16' })
+    using xBadDim = zeros([2, 1, 32], { dtype: 'float16' })
+    using floatIdx = zeros([2], { dtype: 'float32' })
+    using badGScale = ones([4], { dtype: 'float16' })
+
+    assert.throws(() => gatherQmm(xInt, wExp, sExp, bExp, { rhsIndices: [0, 1] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => gatherQmm(x1d, wExp, sExp, bExp, { rhsIndices: [0] }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => gatherQmm(xBadDim, wExp, sExp, bExp, { rhsIndices: [0, 1] }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { rhsIndices: floatIdx }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { rhsIndices: new Float32Array([0, 1]) }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { rhsIndices: [-1, 0] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { rhsIndices: 'bad' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { transpose: 'yes' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { sortedIndices: 'yes' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => gatherQmm(xTokens, wExp, sExp, bExp, { rhsIndices: rhsIdxTensor, globalScale: gScale }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => gatherQmm(zeros([2, 1, 64], { dtype: 'float16' }), nvW, nvS, { mode: 'nvfp4', rhsIndices: [0, 1], globalScale: badGScale }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => gatherQmm(zeros([2, 1, 64], { dtype: 'float16' }), nvW, nvS, { mode: 'nvfp4', globalScale: gScale }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+  })
+
+  it('manages MLXMetalKernel lifecycle (exempt from tidy, tracks outputs, supports object & pair templateArgs) and validates inputs', () => {
+    const { calls, countAlive, countAliveKernels } = installFastQuantMock()
+
+    using x = zeros([32], { dtype: 'float32' })
+    const baseArrays = countAlive()
+
+    const kernel = fastMetalKernel({
+      name: 'fused_scale_shift',
+      inputNames: ['inp'],
+      outputNames: ['out'],
+      source: 'uint idx = thread_position_in_grid.x; out[idx] = inp[idx] * SCALE;'
+    })
+    assert.equal(kernel.name, 'fused_scale_shift')
+    assert.deepEqual(kernel.inputNames, ['inp'])
+    assert.deepEqual(kernel.outputNames, ['out'])
+    assert.equal(kernel.available, true)
+    assert.equal(countAliveKernels(), 1)
+    assert.equal(calls[calls.length - 1].header, '')
+    assert.equal(calls[calls.length - 1].ensureRowContiguous, true)
+    assert.equal(calls[calls.length - 1].atomicOutputs, false)
+
+    // Executing inside tidy() keeps the compiled kernel alive while auto-disposing intermediate output tensors!
+    using escapedOut = tidy(() => {
+      const [tmpOut] = kernel.execute([x], {
+        outputShapes: [[32]],
+        outputDtypes: ['float32'],
+        grid: 32,
+        threadgroup: [32],
+        templateArgs: { T: 'float32', SCALE: 2, FAST: true },
+        initValue: 0.0,
+        verbose: false
+      })
+      assert.deepEqual(tmpOut.shape, [32])
+
+      // Single-input shorthand + array-of-pairs templateArgs
+      const [finalOut] = kernel.execute(x, {
+        outputShapes: [[32]],
+        outputDtypes: ['float16'],
+        grid: [32, 1, 1],
+        threadgroup: [16, 1, 1],
+        templateArgs: [['T', 'float16'], ['SCALE', 4], ['FAST', false]]
+      })
+      return finalOut
+    })
+
+    assert.equal(kernel.available, true, 'tidy() must NEVER auto-dispose a reusable MLXMetalKernel')
+    assert.equal(countAliveKernels(), 1)
+    assert.equal(escapedOut.dtype, 'float16')
+    assert.equal(countAlive(), baseArrays + 1, 'tidy() must dispose intermediate kernel output and keep escaped output')
+
+    // Validation errors on execute()
+    assert.throws(() => kernel.execute([], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [], outputDtypes: ['float32'], grid: 32, threadgroup: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: [], grid: 32, threadgroup: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float64'], grid: 32, threadgroup: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.FLOAT64_UNSUPPORTED)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: [0, 1, 1], threadgroup: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: [32, 0] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: [1, 2, 3, 4], threadgroup: 32 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: 32, templateArgs: { BAD: 1.5 } }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: 32, templateArgs: [['onlyOne']] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: 32, initValue: NaN }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: 32, verbose: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+
+    // Explicit disposal + using disposal + MLX_ERR_DISPOSED guard
+    assert.equal(kernel.dispose(), true)
+    assert.equal(kernel.dispose(), false)
+    assert.equal(kernel.available, false)
+    assert.equal(countAliveKernels(), 0)
+    assert.throws(
+      () => kernel.execute([x], { outputShapes: [[32]], outputDtypes: ['float32'], grid: 32, threadgroup: 32 }),
+      err => err instanceof MLXError && err.code === ERR_CODES.DISPOSED
+    )
+
+    {
+      using scopedKernel = fastMetalKernel({
+        name: 'scoped_k',
+        inputNames: [],
+        outputNames: ['out'],
+        source: 'out[thread_position_in_grid.x] = 1.0f;',
+        header: '// header',
+        ensureRowContiguous: false,
+        atomicOutputs: true
+      })
+      assert.equal(countAliveKernels(), 1)
+      assert.ok(scopedKernel instanceof MLXMetalKernel)
+    }
+    assert.equal(countAliveKernels(), 0, 'using exit must dispose MLXMetalKernel')
+
+    // Spec validation errors on fastMetalKernel()
+    assert.throws(() => fastMetalKernel(null), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: '123bad', inputNames: ['x'], outputNames: ['y'], source: 'y[0]=x[0];' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['x', 'x'], outputNames: ['y'], source: 'y[0]=x[0];' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['x'], outputNames: [], source: 'y[0]=x[0];' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['dup'], outputNames: ['dup'], source: 'dup[0]=0;' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['x'], outputNames: ['y'], source: '   ' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['x'], outputNames: ['y'], source: 'y[0]=x[0];', header: 123 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['x'], outputNames: ['y'], source: 'y[0]=x[0];', ensureRowContiguous: 'yes' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['x'], outputNames: ['y'], source: 'y[0]=x[0];', atomicOutputs: 'no' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => new MLXMetalKernel(null, { name: 'k', inputNames: [], outputNames: ['y'] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
   })
 })

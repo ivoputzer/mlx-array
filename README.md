@@ -11,7 +11,7 @@
 Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math for **Node.js**, bridging V8 JavaScript and Apple's **MLX** Metal GPU engine via an ultra-thin C Node-API (`N-API v8`) addon.
 
 - **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 24.0.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
-- **Focused AI, LLM & media surface**: implements the high-leverage Apple Silicon primitives needed for **4-Bit Quantized Transformer & LLM Inference** (`fastRmsNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantizedMatmul`, on-GPU `sampleLogits`), **Semantic Embeddings & RAG**, **Vision & Spectral Audio DSP** (`prepareImageTensor`, `rfft`/`irfft`, `stftMagnitude`, `conv1d`/`conv2d`), **Accelerate LAPACK Linear Algebra**, and **Safetensors / NPY Disk I/O**.
+- **Focused AI, LLM & media surface**: implements the high-leverage Apple Silicon primitives needed for **4-Bit Quantized Transformer & MoE Inference** (`fastRmsNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantizedMatmul`, `gatherQmm`, on-GPU `sampleLogits`), **Inline Custom Apple Metal Kernels** (`fastMetalKernel` / `MLXMetalKernel`), **Semantic Embeddings & RAG**, **Spatial Vision, Diffusion VAEs & Spectral Audio DSP** (`prepareImageTensor`, `groupNorm`, `conv1d`/`conv2d`, `convTranspose1d`/`convTranspose2d`, `upsampleNearest2d`, `einsum`, `rfft`/`irfft`, `fft2`/`ifft2`, `stftMagnitude`), **Accelerate LAPACK Linear Algebra**, and **Safetensors / NPY Disk I/O**.
 - **Deterministic Unified Memory lifecycle**: first-class Node 24+ `using` (`[Symbol.dispose]`), synchronous `tidy()` and `AsyncLocalStorage`-isolated `asyncTidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
 - **Never crashes the Node process**: lazy Metal device initialization (`import 'mlx-array'` succeeds even on headless/sandboxed CI without a GPU) and thread-local `mlx-c` exception trapping turning every invalid shape, dtype, or path into a typed `MLXError` (`err.code = 'MLX_ERR_*'`).
 
@@ -234,22 +234,55 @@ using spec = stftMagnitude(pcm16kHzFloat32, {
 console.log(spec.shape) // [ 101, 201 ]
 ```
 
+### 7. Inline Custom Apple Metal Kernels (`fastMetalKernel`)
+
+```js
+import { array, fastMetalKernel, tidy } from 'mlx-array'
+
+// Compile a reusable Apple Metal Shading Language (.metal) kernel from JS template strings.
+// `using` disposes the compiled kernel closure at scope exit, while `tidy()` scopes output tensors!
+using swigluResidual = fastMetalKernel({
+  name: 'fused_swiglu_residual',
+  inputNames: ['gate', 'up', 'residual'],
+  outputNames: ['out'],
+  header: 'inline float fast_silu(float x) { return x / (1.0f + metal::exp(-x)); }',
+  source: `
+    uint idx = thread_position_in_grid.x;
+    if (idx < N) {
+      float val = fast_silu(static_cast<float>(gate[idx])) * static_cast<float>(up[idx]) + static_cast<float>(residual[idx]);
+      out[idx] = static_cast<T>(val);
+    }
+  `
+})
+
+using out = tidy(() => {
+  const [y] = swigluResidual.execute([gate, up, residual], {
+    outputShapes: [gate.shape],
+    outputDtypes: ['float16'],
+    grid: [gate.size, 1, 1],
+    threadgroup: [256, 1, 1],
+    templateArgs: { T: 'float16', N: gate.size }
+  })
+  return y
+})
+```
+
 ---
 
 ## API Overview
 
 | Category | Exports |
 | :--- | :--- |
-| **Core & Types** | `MLXResource`, `MLXArray`, `SafetensorsBundle`, `MLXError`, `ERR_CODES`, `DType`, `version` |
+| **Core & Types** | `MLXResource`, `MLXArray`, `MLXMetalKernel`, `SafetensorsBundle`, `MLXError`, `ERR_CODES`, `DType`, `version` |
 | **Lifecycle & Memory** | `tidy`, `asyncTidy`, `keep`, `disposeAll`, `isMLXArray`, `isMetalAvailable`, `deviceInfo`, `memorySnapshot`, `clearCache`, `resetPeakMemory`, `setCacheLimit`, `setMemoryLimit`, `formatBytes`, `formatMemory` |
 | **Creation & Zero-Copy** | `array`, `scalar`, `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`, `createAlignedBuffer`, `createAlignedFloat32Array`, `fromBufferZeroCopy` |
 | **Evaluation & Casting** | `evalSync`, `evalAsync` (supports `{ signal }`), `astype` |
-| **Shape, Structural & Sorting** | `reshape`, `flatten`, `squeeze`, `expandDims`, `transpose` (plus `.T`), `broadcastTo`, `contiguous`, `slice`, `take`, `takeAlongAxis`, `concat`, `stack`, `split`, `repeat`, `tile`, `pad`, `sort`, `argsort`, `argpartition`, `cumsum`, `tril`, `triu` |
-| **Elementwise & Activations** | `add`, `sub`, `mul`, `div`, `pow`, `minimum`, `maximum`, `equal`, `notEqual`, `less`, `lessEqual`, `greater`, `greaterEqual`, `neg`, `abs`, `sqrt`, `rsqrt`, `square`, `exp`, `log`, `sin`, `cos`, `erf`, `tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `where`, `clip` |
-| **Reductions** | `sum`, `mean`, `min`, `max`, `variance` (aliased as `var`), `std`, `norm`, `argmax`, `argmin` |
-| **Fused Transformer & Quantization** | `fastRmsNorm`, `fastLayerNorm`, `fastRope`, `fastScaledDotProductAttention`, `quantize`, `dequantize`, `quantizedMatmul` |
+| **Shape, Structural & Sorting** | `reshape`, `flatten`, `squeeze`, `expandDims`, `transpose` (plus `.T`), `broadcastTo`, `contiguous`, `slice`, `take`, `takeAlongAxis`, `putAlongAxis`, `concat`, `stack`, `split`, `repeat`, `tile`, `pad`, `sort`, `argsort`, `argpartition`, `cumsum`, `cumprod`, `einsum`, `tril`, `triu` |
+| **Elementwise & Activations** | `add`, `sub`, `mul`, `div`, `pow`, `atan2`, `minimum`, `maximum`, `equal`, `notEqual`, `less`, `lessEqual`, `greater`, `greaterEqual`, `neg`, `abs`, `sqrt`, `rsqrt`, `square`, `exp`, `expm1`, `log`, `log1p`, `sin`, `cos`, `floor`, `ceil`, `round`, `sign`, `isnan`, `isinf`, `isfinite`, `erf`, `tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `where`, `clip` |
+| **Reductions** | `sum`, `mean`, `min`, `max`, `logsumexp`, `variance` (aliased as `var`), `std`, `norm`, `argmax`, `argmin` |
+| **Fused Transformer, MoE & Custom Metal** | `fastRmsNorm`, `fastLayerNorm`, `fastRope`, `fastScaledDotProductAttention`, `groupNorm`, `fastMetalKernel`, `quantize`, `dequantize`, `quantizedMatmul`, `gatherQmm` |
 | **PRNG & Token Samplers** | `randomSeed`, `randomKey`, `randomSplit`, `randomUniform`, `randomNormal`, `randomBernoulli`, `randomRandint`, `randomCategorical`, `sampleLogits` |
-| **Embeddings, Vision & Audio DSP** | `matmul`, `dot`, `softmax`, `logSoftmax`, `topK`, `l2Normalize`, `cosineSimilarity`, `meanPool`, `clsPool`, `prepareImageTensor`, `rfft`, `rfftMagnitude`, `irfft`, `hannWindow`, `stftMagnitude`, `conv1d`, `conv2d` |
+| **Embeddings, Vision & Audio DSP** | `matmul`, `dot`, `softmax`, `logSoftmax`, `topK`, `l2Normalize`, `cosineSimilarity`, `meanPool`, `clsPool`, `prepareImageTensor`, `rfft`, `rfftMagnitude`, `irfft`, `fft2`, `ifft2`, `hannWindow`, `stftMagnitude`, `conv1d`, `conv2d`, `convTranspose1d`, `convTranspose2d`, `upsampleNearest2d` |
 | **Matrix Decompositions (`linalg`)** | `linalgQr`, `linalgSvd`, `linalgInv`, `linalgCholesky`, `linalgSolve`, `linalgCross` |
 | **Disk I/O** | `loadSafetensors`, `saveSafetensors`, `loadNpy`, `saveNpy` |
 

@@ -66,3 +66,15 @@ node examples/04-qwen3-minimal.js /path/to/mlx-qwen3-4bit \
 ```
 
 Demonstrates: `quantize`, `dequantize`, `quantizedMatmul`, `fastRmsNorm`, `fastRope`, `fastScaledDotProductAttention`, `silu`, `sampleLogits`, `loadSafetensors`, `take`, `concat`, `disposeAll`, and zero-leak verification.
+
+---
+
+### 5. `05-custom-metal-kernel.js` — Inline Custom Apple Metal Shading Language (MSL) Kernel
+
+Compiles a reusable templated Metal compute shader (`out = silu(gate) * up + residual`) directly from JS template strings via `using kernel = fastMetalKernel(...)`, verifies `float16` numerical parity on a `[512, 14336]` Llama/Qwen SwiGLU tensor (`7.34M` elements), benchmarks single-pass fused Unified Memory bandwidth (`GB/s`) against composed `add(mul(silu(gate), up), residual)`, and verifies `0 B` active Unified Memory delta.
+
+```bash
+node examples/05-custom-metal-kernel.js
+```
+
+Demonstrates: `fastMetalKernel`, `MLXMetalKernel`, `templateArgs`, custom MSL `header` + `thread_position_in_grid`, `tidy`, `evalSync`, `using` kernel disposal, and zero-leak verification.

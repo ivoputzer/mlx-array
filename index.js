@@ -123,12 +123,15 @@ export {
   fastLayerNorm,
   fastRope,
   fastScaledDotProductAttention,
-  groupNorm
+  groupNorm,
+  MLXMetalKernel,
+  fastMetalKernel
 } from './lib/fast.js'
 export {
   quantize,
   dequantize,
-  quantizedMatmul
+  quantizedMatmul,
+  gatherQmm
 } from './lib/quant.js'
 export {
   randomSeed,

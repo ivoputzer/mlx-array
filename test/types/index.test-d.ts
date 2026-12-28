@@ -77,9 +77,12 @@ import {
   fastRope,
   fastScaledDotProductAttention,
   groupNorm,
+  MLXMetalKernel,
+  fastMetalKernel,
   quantize,
   dequantize,
   quantizedMatmul,
+  gatherQmm,
   randomSeed,
   randomKey,
   randomSplit,
@@ -122,6 +125,9 @@ import {
   type RoundOptions,
   type Fft2Options,
   type CumprodOptions,
+  type GatherQmmOptions,
+  type FastMetalKernelSpec,
+  type FastMetalKernelExecuteConfig,
   type TopKResult,
   type QuantizedResult,
   type ComplexSpectrumPair,
@@ -404,6 +410,56 @@ async function verifyTypes (): Promise<void> {
   void cprod
   void ein1
   void ein2
+
+  // v0.3-m3: MoE gatherQmm & inline custom Apple Metal kernels (fastMetalKernel)
+  const gqOpts: GatherQmmOptions = {
+    rhsIndices: array([[0, 1]], { dtype: 'uint32' }),
+    transpose: true,
+    groupSize: 64,
+    bits: 4,
+    mode: 'affine',
+    sortedIndices: false,
+    globalScale: null
+  }
+  using moeW: MLXArray = zeros([2, 32, 8], 'uint32')
+  using moeS: MLXArray = ones([2, 32, 1], 'float16')
+  using moeB: MLXArray = zeros([2, 32, 1], 'float16')
+  using moeOut1: MLXArray = gatherQmm(zeros([1, 1, 1, 64], 'float16'), moeW, moeS, moeB, gqOpts)
+  using moeOut2: MLXArray = gatherQmm(zeros([1, 1, 1, 64], 'float16'), moeW, moeS, { ...gqOpts, biases: moeB })
+
+  const kSpec: FastMetalKernelSpec = {
+    name: 'axpby_test',
+    inputNames: ['x', 'y'],
+    outputNames: ['out'],
+    header: 'constant float kAlpha = 2.0f;',
+    source: 'uint elem = thread_position_in_grid.x; out[elem] = static_cast<T>(kAlpha) * x[elem] + y[elem];',
+    ensureRowContiguous: true,
+    atomicOutputs: false
+  }
+  using customKernel: MLXMetalKernel = fastMetalKernel(kSpec)
+  const execCfgObj: FastMetalKernelExecuteConfig = {
+    outputShapes: [[16]],
+    outputDtypes: ['float32'],
+    grid: [16, 1, 1],
+    threadgroup: [16, 1, 1],
+    templateArgs: { T: 'float32', BLOCK: 16, FAST: true },
+    initValue: 0,
+    verbose: false
+  }
+  const execCfgArr: FastMetalKernelExecuteConfig = {
+    outputShapes: [[16]],
+    outputDtypes: ['float32'],
+    grid: 16,
+    threadgroup: 16,
+    templateArgs: [['T', 'float32'], ['BLOCK', 16], ['FAST', true]]
+  }
+  const [kOut1]: MLXArray[] = customKernel.execute([zeros([16]), ones([16])], execCfgObj)
+  const [kOut2]: MLXArray[] = customKernel.execute([zeros([16]), ones([16])], execCfgArr)
+  kOut1.dispose()
+  kOut2.dispose()
+  if (gqOpts.rhsIndices instanceof MLXArray) gqOpts.rhsIndices.dispose()
+  void moeOut1
+  void moeOut2
 
   // @ts-expect-error float64 is intentionally rejected at compile-time
   zeros([2, 2], { dtype: 'float64' })

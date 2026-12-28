@@ -726,6 +726,87 @@ export interface QuantizedMatmulOptions extends QuantizeOptions {
   biases?: MLXArray | null
 }
 
+export interface GatherQmmOptions extends QuantizedMatmulOptions {
+  /** Optional integer indices gathering rows/batches from `x` (`MLXArray`, integer `TypedArray`, or nested integer array). */
+  lhsIndices?: MLXArray | ArrayBufferView | readonly unknown[] | null
+  /** Optional integer expert indices gathering expert matrices from `[numExperts, Out, In_packed]` `weights`. */
+  rhsIndices?: MLXArray | ArrayBufferView | readonly unknown[] | null
+  /** Optional per-expert `float32` global scale tensor (supported for `'nvfp4'` mode with expert indices). */
+  globalScale?: MLXArray | null
+  /** Hint that expert indices are pre-sorted ascending for coalesced MoE Metal dispatch (`false` default). */
+  sortedIndices?: boolean
+}
+
+export type MetalDim3 =
+  | number
+  | readonly [number]
+  | readonly [number, number]
+  | readonly [number, number, number]
+  | readonly number[]
+  | Int32Array
+
+export type MetalTemplateArgValue = DTypeName | number | boolean
+
+export interface FastMetalKernelSpec {
+  /** C/MSL identifier suffix for the generated Metal compute function (`custom_kernel_<name>`). */
+  name: string
+  /** Ordered C/MSL parameter names bound to each input `MLXArray` (`<name>_shape`, `<name>_strides`, `<name>_ndim` auto-bound when referenced). */
+  inputNames: readonly string[]
+  /** Ordered C/MSL parameter names bound to each output `MLXArray` (must contain at least 1 output). */
+  outputNames: readonly string[]
+  /** Metal Shading Language function body (MLX wraps the `[[kernel]] void ...` signature automatically). */
+  source: string
+  /** Optional Metal Shading Language preamble placed above the kernel signature (helper functions/structs/constants). */
+  header?: string | null
+  /** Materialize strided input views into dense row-major buffers before kernel launch (`true` default). */
+  ensureRowContiguous?: boolean
+  /** Declare output pointers as `device atomic<T>*` for lock-free MSL atomic updates (`false` default). */
+  atomicOutputs?: boolean
+}
+
+export interface FastMetalKernelExecuteConfig {
+  /** Output tensor shapes matching `outputNames` 1-to-1. */
+  outputShapes: ReadonlyArray<readonly number[] | Int32Array>
+  /** Output tensor `DType`s matching `outputNames` 1-to-1. */
+  outputDtypes: readonly DTypeName[]
+  /** Total Metal dispatch threads `[gridX, gridY = 1, gridZ = 1]` (all `>= 1`, `dispatchThreads` semantics). */
+  grid: MetalDim3
+  /** Metal threadgroup dimensions `[tgX, tgY = 1, tgZ = 1]` (all `>= 1`). */
+  threadgroup: MetalDim3
+  /** Optional C++ template specializations as `[[name, value], ...]` pairs or `{ T: 'float32', BLOCK: 64, FAST: true }`. */
+  templateArgs?:
+    | ReadonlyArray<readonly [string, MetalTemplateArgValue]>
+    | Readonly<Record<string, MetalTemplateArgValue>>
+    | null
+  /** Optional scalar value pre-filled into every output buffer prior to kernel execution (useful with `atomicOutputs: true`). */
+  initValue?: number | null
+  /** Print MLX-generated full MSL kernel source to stdout for debugging (`false` default). */
+  verbose?: boolean
+}
+
+/**
+ * Reusable custom Apple Metal Shading Language (MSL) compute kernel runner.
+ * Exempt from `tidy()` auto-disposal so compiled kernels can be reused across `tidy()` loops,
+ * while every output `MLXArray` returned by `.execute()` is tracked by active `tidy()` scopes.
+ */
+export declare class MLXMetalKernel {
+  constructor (
+    ref: object,
+    meta: { name: string; inputNames: readonly string[]; outputNames: readonly string[] }
+  )
+  readonly name: string
+  readonly inputNames: readonly string[]
+  readonly outputNames: readonly string[]
+  readonly ref: object | null
+  readonly available: boolean
+  assertAvailable (): void
+  /** Enqueues the custom Metal kernel onto the GPU stream and returns output `MLXArray[]` matching `outputNames`. */
+  execute (inputs: readonly MLXArray[] | MLXArray, config: FastMetalKernelExecuteConfig): MLXArray[]
+  /** Releases the native custom Metal kernel closure; returns `true` on first call, `false` thereafter. */
+  dispose (): boolean
+  [Symbol.dispose] (): void
+}
+
 /** Elementwise logistic sigmoid `1 / (1 + exp(-x))`. */
 export declare function sigmoid (x: TensorOrScalar): MLXArray
 /** Elementwise hyperbolic tangent `tanh(x)`. */
@@ -797,6 +878,12 @@ export declare function groupNorm (
   options?: GroupNormOptions
 ): MLXArray
 
+/**
+ * Compiles/binds an inline Apple Metal Shading Language (`.metal`) compute kernel from JS strings,
+ * returning a reusable disposable `MLXMetalKernel` runner (`using kernel = fastMetalKernel(...)`).
+ */
+export declare function fastMetalKernel (spec: FastMetalKernelSpec): MLXMetalKernel
+
 /** Quantizes a floating-point 2D+ weight matrix into packed `uint32` weights, `scales`, and `biases`. */
 export declare function quantize (w: MLXArray, options?: QuantizeOptions): QuantizedResult
 
@@ -815,6 +902,18 @@ export declare function quantizedMatmul (
   scales: MLXArray,
   biasesOrOptions?: MLXArray | QuantizedMatmulOptions | null,
   options?: QuantizedMatmulOptions
+): MLXArray
+
+/**
+ * Mixture-of-Experts (MoE) routed quantized matrix multiplication on Metal GPU (`mlx_gather_qmm`),
+ * gathering expert weights via `rhsIndices` (and optional token batches via `lhsIndices`) without dequantizing in RAM.
+ */
+export declare function gatherQmm (
+  x: MLXArray,
+  weights: MLXArray,
+  scales: MLXArray,
+  biasesOrOptions?: MLXArray | GatherQmmOptions | null,
+  options?: GatherQmmOptions
 ): MLXArray
 
 // ============================================================================

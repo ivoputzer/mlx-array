@@ -16,6 +16,7 @@
 extern bool mlx_bridge_has_metal_device(void);
 
 #define ARRAY_RESOURCE_MAGIC 0x4D4C5841u
+#define METAL_KERNEL_RESOURCE_MAGIC 0x4D4C584Bu
 
 typedef struct {
   uint32_t magic;
@@ -23,6 +24,14 @@ typedef struct {
   bool alive;
   int64_t tracked_bytes;
 } ArrayResource;
+
+typedef struct {
+  uint32_t magic;
+  mlx_fast_metal_kernel kernel;
+  bool alive;
+  uint32_t num_inputs;
+  uint32_t num_outputs;
+} MetalKernelResource;
 
 extern _Thread_local char tls_mlx_error[1024];
 extern _Thread_local bool tls_has_error;
