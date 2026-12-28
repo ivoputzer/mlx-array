@@ -130,6 +130,10 @@ import {
   valueAndGrad,
   grad,
   checkpoint,
+  compile,
+  enableCompile,
+  disableCompile,
+  setCompileMode,
   type DTypeName,
   type RoundOptions,
   type Fft2Options,
@@ -140,6 +144,9 @@ import {
   type TreeFlattenResult,
   type GradOptions,
   type DisposableTransformCallable,
+  type CompileMode,
+  type CompileOptions,
+  type MLXCompiledFunction,
   type TopKResult,
   type QuantizedResult,
   type ComplexSpectrumPair,
@@ -505,6 +512,21 @@ async function verifyTypes (): Promise<void> {
   using ckptBlock = checkpoint((x: MLXArray, w: MLXArray) => silu(matmul(x, w)))
   using ckptOut: MLXArray = ckptBlock(ones([2, 4]), ones([4, 4]))
 
+  const cMode: CompileMode = 'enabled'
+  setCompileMode(cMode)
+  disableCompile()
+  enableCompile()
+  const cOpts: CompileOptions = { shapeless: true }
+  using compiledStep: MLXCompiledFunction<(state: typeof paramTree, x: MLXArray) => [MLXArray, typeof paramTree]> = compile(
+    (state: typeof paramTree, x: MLXArray) => [sum(x), state],
+    cOpts
+  )
+  const [compLoss, compState] = compiledStep(paramTree, ones([2, 4]))
+  const isCompiledAvailable: boolean = compiledStep.available
+
+  compLoss.dispose()
+  compState.loraA.dispose()
+  compState.loraB.dispose()
   paramTree.loraA.dispose()
   paramTree.loraB.dispose()
   mappedTree.loraA.dispose()
@@ -527,6 +549,7 @@ async function verifyTypes (): Promise<void> {
   void isVagDisposed
   void dx
   void ckptOut
+  void isCompiledAvailable
 
   // @ts-expect-error float64 is intentionally rejected at compile-time
   zeros([2, 2], { dtype: 'float64' })

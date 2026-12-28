@@ -7,16 +7,21 @@ import {
   memorySnapshot,
   clearCache,
   tidy,
+  disposeAll,
   evalSync,
   evalAsync,
   array,
   scalar,
+  zeros,
   randomKey,
   randomSplit,
   randomNormal,
   add,
   sub,
   mul,
+  div,
+  pow,
+  sqrt,
   sin,
   cos,
   square,
@@ -25,6 +30,7 @@ import {
   matmul,
   dot,
   silu,
+  gelu,
   quantize,
   quantizedMatmul,
   treeMap,
@@ -33,7 +39,11 @@ import {
   jvp,
   valueAndGrad,
   grad,
-  checkpoint
+  checkpoint,
+  compile,
+  enableCompile,
+  disableCompile,
+  setCompileMode
 } from '../../index.js'
 
 function assertAllClose (actual, expected, atol = 1e-4, label = '') {
@@ -378,6 +388,364 @@ describe('native Apple Silicon Metal autograd, parameter trees & function transf
       }
       if (trainX) trainX.dispose()
       if (targetY) targetY.dispose()
+    }
+  })
+
+  it('fuses activation chains with compile(), replays C++ tapes (traceCount === 1), toggles compile modes, and evicts failed first traces', () => {
+    using key = randomKey(404)
+    const [k1, k2] = randomSplit(key, 2)
+    try {
+      using x16 = randomNormal([16, 64], { scale: 0.8, key: k1 })
+      using x8 = randomNormal([8, 64], { scale: 0.8, key: k2 })
+      evalSync(x16, x8)
+      clearCache()
+      const baseMem = memorySnapshot().active
+
+      const eagerChain = t => tidy(() => ({
+        act: add(mul(silu(t), gelu(t, { approx: 'tanh' })), cos(t)),
+        energy: mean(square(t))
+      }))
+
+      let traceCount = 0
+      using compiledChain = compile(t => {
+        traceCount++
+        return {
+          act: add(mul(silu(t), gelu(t, { approx: 'tanh' })), cos(t)),
+          energy: mean(square(t))
+        }
+      })
+
+      const refObj16 = eagerChain(x16)
+      using ref16 = refObj16.act
+      using refEnergy16 = refObj16.energy
+      const ref16Vals = Array.from(ref16.toTypedArray())
+      const ref16EnergyVal = refEnergy16.item()
+
+      // 5 consecutive calls on [16, 64] -> traced ONCE, replayed 4x directly from C++ CompileCache!
+      for (let i = 0; i < 5; i++) {
+        const res = compiledChain(x16)
+        try {
+          assertAllClose(Array.from(res.act.toTypedArray()), ref16Vals, 1e-5, `compiled activation replay #${i}`)
+          assertAllClose([res.energy.item()], [ref16EnergyVal], 1e-5, `compiled scalar energy replay #${i}`)
+        } finally {
+          res.act.dispose()
+          res.energy.dispose()
+        }
+      }
+      assert.equal(traceCount, 1, 'Expected traceCount === 1 across 5 matching-shape Metal executions')
+
+      // Shape change [8, 64] re-traces once, and returning to [16, 64] hits C++ cache without re-tracing
+      {
+        const res8 = compiledChain(x8)
+        const ref8 = eagerChain(x8)
+        try {
+          assertAllClose(Array.from(res8.act.toTypedArray()), Array.from(ref8.act.toTypedArray()), 1e-5)
+        } finally {
+          res8.act.dispose()
+          res8.energy.dispose()
+          ref8.act.dispose()
+          ref8.energy.dispose()
+        }
+        assert.equal(traceCount, 2)
+
+        const res16Back = compiledChain(x16)
+        try {
+          assertAllClose(Array.from(res16Back.act.toTypedArray()), ref16Vals, 1e-5)
+        } finally {
+          res16Back.act.dispose()
+          res16Back.energy.dispose()
+        }
+        assert.equal(traceCount, 2, 'Returning to [16, 64] must hit C++ CompileCache without re-tracing')
+      }
+
+      // Dynamic disableCompile / setCompileMode / enableCompile parity
+      try {
+        disableCompile()
+        const eagerViaDisabled = compiledChain(x16)
+        try {
+          assertAllClose(Array.from(eagerViaDisabled.act.toTypedArray()), ref16Vals, 1e-5)
+        } finally {
+          eagerViaDisabled.act.dispose()
+          eagerViaDisabled.energy.dispose()
+        }
+        assert.equal(traceCount, 3, 'disableCompile() must dynamically run fn eagerly')
+
+        for (const mode of ['no_fuse', 'no_simplify']) {
+          setCompileMode(mode)
+          const modeRes = compiledChain(x16)
+          try {
+            assertAllClose(Array.from(modeRes.act.toTypedArray()), ref16Vals, 1e-5, `mode=${mode}`)
+          } finally {
+            modeRes.act.dispose()
+            modeRes.energy.dispose()
+          }
+        }
+      } finally {
+        enableCompile()
+      }
+
+      // Throwing on first trace unwinds exact JS Error, evicts failed cache entry, and recovers cleanly
+      let failFirst = true
+      const firstTraceBoom = new EvalError('first compile trace aborted')
+      using recoverable = compile(t => {
+        const tmp = sin(t)
+        if (failFirst) {
+          assert.equal(tmp.available, true)
+          throw firstTraceBoom
+        }
+        return mul(tmp, 2.0)
+      })
+      assert.throws(
+        () => recoverable(x8),
+        err => err === firstTraceBoom
+      )
+      failFirst = false
+      using recoveredOut = recoverable(x8)
+      using expectedRecovered = tidy(() => mul(sin(x8), 2.0))
+      assertAllClose(Array.from(recoveredOut.toTypedArray()), Array.from(expectedRecovered.toTypedArray()), 1e-5)
+
+      ref16.dispose()
+      refEnergy16.dispose()
+      recoveredOut.dispose()
+      expectedRecovered.dispose()
+      compiledChain.dispose()
+      recoverable.dispose()
+
+      clearCache()
+      assert.equal(memorySnapshot().active - baseMem, 0, 'compile() lifecycle & error eviction must leak 0 B')
+    } finally {
+      enableCompile()
+      k1.dispose()
+      k2.dispose()
+    }
+  })
+
+  it('executes compile(fn, { shapeless: true }) across varying batch sizes B = 4, 9, 17 with traceCount === 1 and 0 B leak', () => {
+    using key = randomKey(405)
+    const keys = randomSplit(key, 5)
+    try {
+      using w = randomNormal([32, 16], { scale: 0.25, key: keys[0] })
+      using bias = randomNormal([1, 16], { scale: 0.1, key: keys[1] })
+      using b4 = randomNormal([4, 32], { scale: 0.5, key: keys[2] })
+      using b9 = randomNormal([9, 32], { scale: 0.5, key: keys[3] })
+      using b17 = randomNormal([17, 32], { scale: 0.5, key: keys[4] })
+      evalSync(w, bias, b4, b9, b17)
+
+      clearCache()
+      const baseMem = memorySnapshot().active
+
+      let traceCount = 0
+      const forwardOp = (x, weight, b) => silu(add(matmul(x, weight), b))
+
+      {
+        using shapelessProj = compile((x, weight, b) => {
+          traceCount++
+          return forwardOp(x, weight, b)
+        }, { shapeless: true })
+
+        for (const batch of [b4, b9, b17, b4, b9]) {
+          using out = shapelessProj(batch, w, bias)
+          using ref = tidy(() => forwardOp(batch, w, bias))
+          assert.deepEqual(out.shape, [batch.shape[0], 16])
+          assertAllClose(
+            Array.from(out.toTypedArray()),
+            Array.from(ref.toTypedArray()),
+            1e-5,
+            `shapeless batch B=${batch.shape[0]}`
+          )
+        }
+        assert.equal(traceCount, 1, 'shapeless: true must trace once across B = 4, 9, 17')
+      }
+
+      clearCache()
+      assert.equal(memorySnapshot().active - baseMem, 0, 'shapeless compile() must leak 0 B')
+    } finally {
+      for (const k of keys) k.dispose()
+    }
+  })
+
+  it('fuses valueAndGrad + functional AdamW state tree inside compile() with traceCount === 1, eager parity within 1e-4, and 0 B leak', () => {
+    using rootKey = randomKey(406)
+    const [kW, kTrueA, kTrueB, kInitA, kInitB, kX] = randomSplit(rootKey, 6)
+
+    let frozenQ = null
+    let trainX = null
+    let targetY = null
+    let compiledState = null
+    let eagerState = null
+
+    const disposeAdamState = st => {
+      if (!st) return
+      disposeAll([
+        st.params.loraA,
+        st.params.loraB,
+        st.m.loraA,
+        st.m.loraB,
+        st.v.loraA,
+        st.v.loraB,
+        st.step
+      ])
+    }
+
+    try {
+      using baseFloat = randomNormal([16, 64], { scale: 0.1, key: kW })
+      frozenQ = quantize(baseFloat, { groupSize: 64, bits: 4, mode: 'affine' })
+      using trueA = randomNormal([64, 4], { scale: 0.25, key: kTrueA })
+      using trueB = randomNormal([4, 16], { scale: 0.25, key: kTrueB })
+
+      trainX = randomNormal([16, 64], { scale: 0.5, key: kX })
+      targetY = tidy(() => {
+        const base = quantizedMatmul(trainX, frozenQ.weights, frozenQ.scales, frozenQ.biases)
+        return add(base, matmul(matmul(trainX, trueA), trueB))
+      })
+
+      using initA = randomNormal([64, 4], { scale: 0.05, key: kInitA })
+      using initB = randomNormal([4, 16], { scale: 0.05, key: kInitB })
+      evalSync(frozenQ.weights, frozenQ.scales, frozenQ.biases, trainX, targetY, initA, initB)
+
+      const cloneInitialState = () => ({
+        params: {
+          loraA: add(initA, 0.0),
+          loraB: add(initB, 0.0)
+        },
+        m: {
+          loraA: zeros([64, 4]),
+          loraB: zeros([4, 16])
+        },
+        v: {
+          loraA: zeros([64, 4]),
+          loraB: zeros([4, 16])
+        },
+        step: scalar(0.0)
+      })
+
+      compiledState = cloneInitialState()
+      eagerState = cloneInitialState()
+      evalSync(
+        compiledState.params.loraA, compiledState.params.loraB,
+        compiledState.m.loraA, compiledState.m.loraB,
+        compiledState.v.loraA, compiledState.v.loraB, compiledState.step,
+        eagerState.params.loraA, eagerState.params.loraB,
+        eagerState.m.loraA, eagerState.m.loraB,
+        eagerState.v.loraA, eagerState.v.loraB, eagerState.step
+      )
+
+      using lossAndGrad = valueAndGrad((p, xBatch, yBatch) => {
+        const baseOut = quantizedMatmul(xBatch, frozenQ.weights, frozenQ.scales, frozenQ.biases)
+        const pred = add(baseOut, matmul(matmul(xBatch, p.loraA), p.loraB))
+        return mean(square(sub(pred, yBatch)))
+      })
+
+      const lr = 0.008
+      const beta1 = 0.9
+      const beta2 = 0.999
+      const eps = 1e-8
+      const weightDecay = 0.01
+
+      const adamwStepImpl = (state, xBatch, yBatch) => {
+        const [loss, grads] = lossAndGrad(state.params, xBatch, yBatch)
+        const nextStep = add(state.step, 1.0)
+        const nextM = treeMap((m, g) => add(mul(beta1, m), mul(1.0 - beta1, g)), state.m, grads)
+        const nextV = treeMap((v, g) => add(mul(beta2, v), mul(1.0 - beta2, square(g))), state.v, grads)
+        const bc1 = sub(1.0, pow(beta1, nextStep))
+        const bc2 = sub(1.0, pow(beta2, nextStep))
+        const nextParams = treeMap((p, m, v) => {
+          const mHat = div(m, bc1)
+          const vHat = div(v, bc2)
+          const decayed = mul(1.0 - lr * weightDecay, p)
+          return sub(decayed, mul(lr, div(mHat, add(sqrt(vHat), eps))))
+        }, state.params, nextM, nextV)
+        return [loss, { params: nextParams, m: nextM, v: nextV, step: nextStep }]
+      }
+
+      let traceCount = 0
+      using compiledAdamW = compile((state, xBatch, yBatch) => {
+        traceCount++
+        return adamwStepImpl(state, xBatch, yBatch)
+      })
+
+      // Step 1 warmup (triggers the single compile trace) before recording active memory baseline
+      const compiledLosses = []
+      const eagerLosses = []
+
+      const runOneStep = (stepRunner, currentSt, lossArr) => {
+        const nextSt = tidy(() => {
+          const [loss, updated] = stepRunner(currentSt, trainX, targetY)
+          evalSync(
+            loss,
+            updated.params.loraA,
+            updated.params.loraB,
+            updated.m.loraA,
+            updated.m.loraB,
+            updated.v.loraA,
+            updated.v.loraB,
+            updated.step
+          )
+          lossArr.push(loss.item())
+          return updated
+        })
+        disposeAdamState(currentSt)
+        return nextSt
+      }
+
+      compiledState = runOneStep(compiledAdamW, compiledState, compiledLosses)
+      eagerState = runOneStep(adamwStepImpl, eagerState, eagerLosses)
+      assert.equal(traceCount, 1)
+
+      clearCache()
+      const baselineActive = memorySnapshot().active
+
+      // Remaining 49 iterations (total 50 iterations)
+      for (let i = 1; i < 50; i++) {
+        compiledState = runOneStep(compiledAdamW, compiledState, compiledLosses)
+        eagerState = runOneStep(adamwStepImpl, eagerState, eagerLosses)
+      }
+
+      assert.equal(traceCount, 1, 'Expected traceCount === 1 across all 50 compiled AdamW steps')
+
+      // Monotonic loss reduction across every step on full-batch deterministic quadratic/LoRA objective
+      for (let i = 1; i < compiledLosses.length; i++) {
+        assert.ok(
+          compiledLosses[i] < compiledLosses[i - 1],
+          `Expected monotonic AdamW loss reduction at step ${i}: ${compiledLosses[i]} vs ${compiledLosses[i - 1]}`
+        )
+      }
+      assert.ok(
+        compiledLosses[49] < compiledLosses[0] * 0.2,
+        `Expected >80% monotonic loss reduction over 50 compiled AdamW steps: ${compiledLosses[0]} -> ${compiledLosses[49]}`
+      )
+
+      // Exact numerical parity between compiled and eager AdamW across all 50 losses and final weights
+      assertAllClose(compiledLosses, eagerLosses, 1e-4, 'compiled vs eager AdamW 50-step loss trajectory')
+      assertAllClose(
+        Array.from(compiledState.params.loraA.toTypedArray()),
+        Array.from(eagerState.params.loraA.toTypedArray()),
+        1e-4,
+        'compiled vs eager AdamW final loraA'
+      )
+      assertAllClose(
+        Array.from(compiledState.params.loraB.toTypedArray()),
+        Array.from(eagerState.params.loraB.toTypedArray()),
+        1e-4,
+        'compiled vs eager AdamW final loraB'
+      )
+
+      clearCache()
+      const afterActive = memorySnapshot().active
+      assert.equal(
+        afterActive - baselineActive,
+        0,
+        `Expected 0 B active Unified Memory delta across compiled AdamW loop, got ${afterActive - baselineActive} B`
+      )
+    } finally {
+      for (const k of [kW, kTrueA, kTrueB, kInitA, kInitB, kX]) k.dispose()
+      if (frozenQ) {
+        disposeAll([frozenQ.weights, frozenQ.scales, frozenQ.biases])
+      }
+      if (trainX) trainX.dispose()
+      if (targetY) targetY.dispose()
+      disposeAdamState(compiledState)
+      disposeAdamState(eagerState)
     }
   })
 })

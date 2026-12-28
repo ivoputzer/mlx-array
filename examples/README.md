@@ -78,3 +78,15 @@ node examples/05-custom-metal-kernel.js
 ```
 
 Demonstrates: `fastMetalKernel`, `MLXMetalKernel`, `templateArgs`, custom MSL `header` + `thread_position_in_grid`, `tidy`, `evalSync`, `using` kernel disposal, and zero-leak verification.
+
+---
+
+### 6. `06-autograd-lora-train.js` — Pure-JS 4-Bit LoRA Fine-Tuning (`valueAndGrad` + `compile` + Functional AdamW)
+
+Fine-tunes rank-8 `float32` LoRA adapters (`lora_a`, `lora_b`) on top of a frozen 4-bit affine-quantized (`Q4_64`) base projection using `valueAndGrad()` + `compile()` + a pure functional AdamW state tree (`{ params, m, v, step }`), benchmarks eager vs. `compile()` training step throughput (`steps/s` with `traceCount === 1`), saves & reloads the trained adapter via `saveSafetensors` / `loadSafetensors`, and verifies `0 B` leaked Unified Memory.
+
+```bash
+node examples/06-autograd-lora-train.js
+```
+
+Demonstrates: `valueAndGrad`, `compile`, `treeFlatten`, `treeMap`, `quantize`, `quantizedMatmul`, `saveSafetensors`, `loadSafetensors`, `tidy`, `disposeAll`, and zero-leak verification.
