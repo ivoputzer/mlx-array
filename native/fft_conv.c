@@ -544,10 +544,14 @@ static napi_value Export_StftPad(napi_env env, napi_callback_info info) {
     return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "stftPad axis is out of bounds");
   }
 
+  int64_t padded_dim = (int64_t)mlx_array_dim(a, norm_axis) + (int64_t)pad_left + (int64_t)pad_right;
+  if (padded_dim > (int64_t)INT_MAX) {
+    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "stftPad output dimension overflows int32");
+  }
+
   char mode_buf[32] = { 0 };
-  size_t mode_len = 0;
-  if (napi_get_value_string_utf8(env, args[4], mode_buf, sizeof(mode_buf), &mode_len) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "stftPad mode must be a string");
+  if (!ExtractUTF8FixedNoNul(env, args[4], false, NULL, true, mode_buf, sizeof(mode_buf), "stftPad mode must be a string")) {
+    return NULL;
   }
   if (strcmp(mode_buf, "constant") != 0 &&
       strcmp(mode_buf, "reflect") != 0 &&
@@ -623,6 +627,16 @@ static napi_value Export_Conv1d(napi_env env, napi_callback_info info) {
     );
   }
 
+  if (mlx_array_ndim(input) == 3 && mlx_array_ndim(weight) == 3) {
+    int64_t in_l = (int64_t)mlx_array_dim(input, 1);
+    int64_t k_l = (int64_t)mlx_array_dim(weight, 1);
+    int64_t eff_k = k_l > 0 ? (1LL + (int64_t)dilation * (k_l - 1LL)) : 0LL;
+    int64_t padded_l = in_l + 2LL * (int64_t)padding;
+    if (eff_k <= 0 || eff_k > (int64_t)INT_MAX || padded_l > (int64_t)INT_MAX || padded_l < eff_k) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "conv1d spatial/kernel dimensions overflow or underflow int32");
+    }
+  }
+
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
@@ -677,6 +691,23 @@ static napi_value Export_Conv2d(napi_env env, napi_callback_info info) {
       "MLX_ERR_INVALID_ARG",
       "conv2d requires positive stride/dilation/groups and non-negative padding"
     );
+  }
+
+  if (mlx_array_ndim(input) == 4 && mlx_array_ndim(weight) == 4) {
+    int64_t in_h = (int64_t)mlx_array_dim(input, 1);
+    int64_t in_w = (int64_t)mlx_array_dim(input, 2);
+    int64_t k_h = (int64_t)mlx_array_dim(weight, 1);
+    int64_t k_w = (int64_t)mlx_array_dim(weight, 2);
+    int64_t eff_kh = k_h > 0 ? (1LL + (int64_t)dil_h * (k_h - 1LL)) : 0LL;
+    int64_t eff_kw = k_w > 0 ? (1LL + (int64_t)dil_w * (k_w - 1LL)) : 0LL;
+    int64_t pad_in_h = in_h + 2LL * (int64_t)pad_h;
+    int64_t pad_in_w = in_w + 2LL * (int64_t)pad_w;
+    if (eff_kh <= 0 || eff_kw <= 0 ||
+        eff_kh > (int64_t)INT_MAX || eff_kw > (int64_t)INT_MAX ||
+        pad_in_h > (int64_t)INT_MAX || pad_in_w > (int64_t)INT_MAX ||
+        pad_in_h < eff_kh || pad_in_w < eff_kw) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "conv2d spatial/kernel dimensions overflow or underflow int32");
+    }
   }
 
   mlx_array out = mlx_array_new();
@@ -736,6 +767,19 @@ static napi_value Export_ConvTranspose1d(napi_env env, napi_callback_info info) 
       "MLX_ERR_INVALID_ARG",
       "convTranspose1d requires positive stride/dilation/groups and non-negative padding/outputPadding"
     );
+  }
+
+  if (mlx_array_ndim(input) == 3 && mlx_array_ndim(weight) == 3) {
+    int64_t in_l = (int64_t)mlx_array_dim(input, 1);
+    int64_t k_l = (int64_t)mlx_array_dim(weight, 1);
+    if (in_l <= 0 || k_l <= 0) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "convTranspose1d spatial/kernel dimensions must be >= 1");
+    }
+    int64_t out_l = (in_l - 1LL) * (int64_t)stride - 2LL * (int64_t)padding +
+                    (int64_t)dilation * (k_l - 1LL) + (int64_t)out_pad + 1LL;
+    if (out_l <= 0 || out_l > (int64_t)INT_MAX) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "convTranspose1d output length overflows or underflows int32");
+    }
   }
 
   mlx_array out = mlx_array_new();
@@ -801,6 +845,23 @@ static napi_value Export_ConvTranspose2d(napi_env env, napi_callback_info info) 
       "MLX_ERR_INVALID_ARG",
       "convTranspose2d requires positive stride/dilation/groups and non-negative padding/outputPadding"
     );
+  }
+
+  if (mlx_array_ndim(input) == 4 && mlx_array_ndim(weight) == 4) {
+    int64_t in_h = (int64_t)mlx_array_dim(input, 1);
+    int64_t in_w = (int64_t)mlx_array_dim(input, 2);
+    int64_t k_h = (int64_t)mlx_array_dim(weight, 1);
+    int64_t k_w = (int64_t)mlx_array_dim(weight, 2);
+    if (in_h <= 0 || in_w <= 0 || k_h <= 0 || k_w <= 0) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "convTranspose2d spatial/kernel dimensions must be >= 1");
+    }
+    int64_t out_h = (in_h - 1LL) * (int64_t)stride_h - 2LL * (int64_t)pad_h +
+                    (int64_t)dil_h * (k_h - 1LL) + (int64_t)out_pad_h + 1LL;
+    int64_t out_w = (in_w - 1LL) * (int64_t)stride_w - 2LL * (int64_t)pad_w +
+                    (int64_t)dil_w * (k_w - 1LL) + (int64_t)out_pad_w + 1LL;
+    if (out_h <= 0 || out_w <= 0 || out_h > (int64_t)INT_MAX || out_w > (int64_t)INT_MAX) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "convTranspose2d output spatial shape overflows or underflows int32");
+    }
   }
 
   mlx_array out = mlx_array_new();

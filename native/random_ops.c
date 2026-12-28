@@ -171,8 +171,12 @@ static napi_value Export_RandomSplit(napi_env env, napi_callback_info info) {
   if (!ExtractRequiredPRNGKey(env, args[0], &key)) return NULL;
 
   int32_t num = 0;
-  if (napi_get_value_int32(env, args[1], &num) != napi_ok || num < 1) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "randomSplit num must be an integer >= 1");
+  if (napi_get_value_int32(env, args[1], &num) != napi_ok || num < 1 || num > MLX_MAX_RANDOM_SPLIT) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "randomSplit num must be an integer in [1, 65536]"
+    );
   }
 
   if (num == 2) {

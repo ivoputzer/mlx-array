@@ -79,6 +79,14 @@ target_compile_definitions(mlx_node_addon PRIVATE
   PACKAGE_VERSION="${MLX_ARRAY_PKG_VERSION}"
 )
 
+target_compile_options(mlx_node_addon PRIVATE
+  -Wall
+  -Wextra
+  -Wformat=2
+  -Wformat-security
+  -fstack-protector-strong
+)
+
 target_link_libraries(mlx_node_addon PRIVATE
   mlxc
   "-framework Foundation"

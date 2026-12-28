@@ -20,6 +20,10 @@ extern bool mlx_bridge_has_metal_device(void);
 #define CLOSURE_RESOURCE_MAGIC 0x4D4C5843u
 #define VALUE_AND_GRAD_RESOURCE_MAGIC 0x4D4C5847u
 
+#define MLX_MAX_NDIM 64
+#define MLX_MAX_HOST_BUFFER_BYTES ((size_t)4ULL * 1024ULL * 1024ULL * 1024ULL)
+#define MLX_MAX_RANDOM_SPLIT 65536
+
 typedef struct {
   uint32_t magic;
   mlx_array arr;
@@ -74,9 +78,28 @@ napi_value WrapVectorArrayToJS(napi_env env, mlx_vector_array vec);
 bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array *out_vec, uint32_t *out_len);
 
 bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args);
+bool IsSupportedMLXArrayDtype(mlx_dtype dt);
 bool ExtractDtypeArg(napi_env env, napi_value val, mlx_dtype *out_dtype);
 bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr, int *out_ndim, size_t *out_product);
 bool ExtractRawInt32Array(napi_env env, napi_value val, const int **out_ptr, size_t *out_len);
+bool ExtractUTF8FixedNoNul(
+  napi_env env,
+  napi_value val,
+  bool allow_null_default,
+  const char *default_str,
+  bool require_non_empty,
+  char *buf,
+  size_t buf_size,
+  const char *err_msg
+);
+bool ExtractUTF8HeapNoNul(
+  napi_env env,
+  napi_value val,
+  bool allow_null_empty,
+  bool require_non_empty,
+  char **out_str,
+  const char *err_msg
+);
 
 napi_value CastAndWrapIfNeeded(napi_env env, mlx_array arr, mlx_dtype target_dtype);
 int EvalVectorSafe(const mlx_vector_array vec, char *err_buf, size_t err_buf_len);
@@ -84,6 +107,8 @@ int EvalSingleSafe(mlx_array arr, char *err_buf, size_t err_buf_len);
 
 void SetObjectDouble(napi_env env, napi_value obj, const char *key, double val);
 void SetObjectString(napi_env env, napi_value obj, const char *key, const char *val);
+bool DefineOwnPropertyValue(napi_env env, napi_value obj, const char *key, napi_value val);
+bool DefineOwnPropertyString(napi_env env, napi_value obj, const char *key, const char *val);
 
 #define MLX_METHOD(name, fn) \
   { name, NULL, fn, NULL, NULL, NULL, (napi_property_attributes)(napi_writable | napi_enumerable | napi_configurable), NULL }

@@ -476,7 +476,7 @@ static bool CreateMLXClosureFromJS(napi_env env, napi_value js_fn, mlx_closure *
 // ============================================================================
 
 static bool DestroyClosureResource(ClosureResource *res) {
-  if (res != NULL && res->alive) {
+  if (res != NULL && res->magic == CLOSURE_RESOURCE_MAGIC && res->alive) {
     if (res->cls.ctx != NULL) {
       mlx_closure_free(res->cls);
       res->cls.ctx = NULL;
@@ -517,7 +517,7 @@ static bool ExtractClosureResource(napi_env env, napi_value val, ClosureResource
 }
 
 static bool DestroyValueAndGradResource(ValueAndGradResource *res) {
-  if (res != NULL && res->alive) {
+  if (res != NULL && res->magic == VALUE_AND_GRAD_RESOURCE_MAGIC && res->alive) {
     if (res->vag.ctx != NULL) {
       mlx_closure_value_and_grad_free(res->vag);
       res->vag.ctx = NULL;
@@ -762,6 +762,12 @@ static napi_value Export_ValueAndGradApply(napi_env env, napi_callback_info info
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "valueAndGrad requires at least one input tensor");
   }
 
+  // TOCTOU defense: re-verify ValueAndGradResource remained alive across JS array element getters!
+  if (vres->magic != VALUE_AND_GRAD_RESOURCE_MAGIC || !vres->alive || vres->vag.ctx == NULL) {
+    mlx_vector_array_free(inputs_vec);
+    return ThrowMLXError(env, "MLX_ERR_DISPOSED", "Cannot invoke a disposed valueAndGrad/grad function");
+  }
+
   mlx_vector_array res_vals = mlx_vector_array_new();
   mlx_vector_array res_grads = mlx_vector_array_new();
 
@@ -886,6 +892,12 @@ static napi_value Export_ClosureApply(napi_env env, napi_callback_info info) {
     if (inputs_vec.ctx == NULL) {
       return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to allocate empty closure input vector");
     }
+  }
+
+  // TOCTOU defense: re-verify ClosureResource remained alive across JS array element getters!
+  if (cres->magic != CLOSURE_RESOURCE_MAGIC || !cres->alive || cres->cls.ctx == NULL) {
+    mlx_vector_array_free(inputs_vec);
+    return ThrowMLXError(env, "MLX_ERR_DISPOSED", "Cannot invoke a disposed MLX transform closure");
   }
 
   mlx_vector_array res_outs = mlx_vector_array_new();

@@ -69,31 +69,7 @@ static bool ExtractSafeModeString(
   const char *default_str,
   const char *err_msg
 ) {
-  napi_valuetype t;
-  if (napi_typeof(env, val, &t) != napi_ok) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  if (t == napi_null || t == napi_undefined) {
-    snprintf(buf, buf_size, "%s", default_str != NULL ? default_str : "");
-    return true;
-  }
-  if (t != napi_string) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  size_t str_len = 0;
-  if (napi_get_value_string_utf8(env, val, NULL, 0, &str_len) != napi_ok || str_len >= buf_size) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  size_t copied = 0;
-  if (napi_get_value_string_utf8(env, val, buf, buf_size, &copied) != napi_ok) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  buf[copied] = '\0';
-  return true;
+  return ExtractUTF8FixedNoNul(env, val, true, default_str, false, buf, buf_size, err_msg);
 }
 
 static napi_value RunUnaryFastOp(napi_env env, napi_callback_info info, MLXUnaryOpFn fn) {
@@ -710,7 +686,7 @@ static napi_value Export_GatherQmm(napi_env env, napi_callback_info info) {
 // ============================================================================
 
 static bool DestroyMetalKernelResource(MetalKernelResource *res) {
-  if (res != NULL && res->alive) {
+  if (res != NULL && res->magic == METAL_KERNEL_RESOURCE_MAGIC && res->alive) {
     if (res->kernel.ctx != NULL) {
       mlx_fast_metal_kernel_free(res->kernel);
       res->kernel.ctx = NULL;
@@ -761,51 +737,7 @@ static bool ExtractHeapUtf8String(
   char **out_str,
   const char *err_msg
 ) {
-  *out_str = NULL;
-  napi_valuetype t;
-  if (napi_typeof(env, val, &t) != napi_ok) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  if (allow_null_as_empty && (t == napi_null || t == napi_undefined)) {
-    char *empty = (char *)malloc(1);
-    if (empty == NULL) {
-      ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating string");
-      return false;
-    }
-    empty[0] = '\0';
-    *out_str = empty;
-    return true;
-  }
-  if (t != napi_string) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-
-  size_t len = 0;
-  if (napi_get_value_string_utf8(env, val, NULL, 0, &len) != napi_ok) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  if (require_non_empty && len == 0) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-
-  char *buf = (char *)malloc(len + 1);
-  if (buf == NULL) {
-    ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating string");
-    return false;
-  }
-  size_t copied = 0;
-  if (napi_get_value_string_utf8(env, val, buf, len + 1, &copied) != napi_ok) {
-    free(buf);
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
-    return false;
-  }
-  buf[copied] = '\0';
-  *out_str = buf;
-  return true;
+  return ExtractUTF8HeapNoNul(env, val, allow_null_as_empty, require_non_empty, out_str, err_msg);
 }
 
 static bool ExtractVectorStringArg(
@@ -1164,6 +1096,12 @@ static napi_value Export_FastMetalKernelApply(napi_env env, napi_callback_info i
     goto cleanup;
   }
   mlx_fast_metal_kernel_config_set_verbose(cfg, verbose);
+
+  // TOCTOU defense: re-verify MetalKernelResource remained alive across JS array element getters!
+  if (kres->magic != METAL_KERNEL_RESOURCE_MAGIC || !kres->alive || kres->kernel.ctx == NULL) {
+    ThrowMLXError(env, "MLX_ERR_DISPOSED", "Cannot execute a disposed MLXMetalKernel");
+    goto cleanup;
+  }
 
   mlx_vector_array outputs_vec = mlx_vector_array_new();
   pthread_mutex_lock(&g_eval_mutex);
