@@ -39,6 +39,11 @@ export interface RawSafetensorsResult {
   metadata: Record<string, string>
 }
 
+export interface RawTopPFilterResult {
+  sortedLogits: NativeArrayHandle
+  sortedIndices: NativeArrayHandle
+}
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -252,6 +257,66 @@ export interface MLXDriver {
     groupSize: number,
     bits: number,
     mode: string
+  ): NativeArrayHandle
+
+  randomSeed (seed: bigint | number): void
+  randomKey (seed: bigint | number): NativeArrayHandle
+  randomSplit (key: NativeArrayHandle, num: number): NativeArrayHandle[]
+  randomUniform (
+    shape: Int32Array,
+    low: NativeArrayHandle,
+    high: NativeArrayHandle,
+    dtypeCode: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomNormal (
+    shape: Int32Array,
+    dtypeCode: number,
+    loc: number,
+    scale: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomNormalBroadcast (
+    shape: Int32Array,
+    dtypeCode: number,
+    loc: NativeArrayHandle | null,
+    scale: NativeArrayHandle | null,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomBernoulli (
+    p: NativeArrayHandle,
+    shape: Int32Array,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomRandint (
+    low: NativeArrayHandle,
+    high: NativeArrayHandle,
+    shape: Int32Array,
+    dtypeCode: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomCategorical (
+    logits: NativeArrayHandle,
+    axis: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomCategoricalNumSamples (
+    logits: NativeArrayHandle,
+    axis: number,
+    numSamples: number,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomCategoricalShape (
+    logits: NativeArrayHandle,
+    axis: number,
+    shape: Int32Array,
+    key: NativeArrayHandle | null
+  ): NativeArrayHandle
+  randomTopKMask (logits: NativeArrayHandle, k: number): NativeArrayHandle
+  randomTopPFilter (logits: NativeArrayHandle, topP: number): RawTopPFilterResult
+  randomTakeSortedTokens (
+    sortedIndices: NativeArrayHandle,
+    sampledIdx: NativeArrayHandle
   ): NativeArrayHandle
 }
 
