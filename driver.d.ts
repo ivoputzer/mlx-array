@@ -194,6 +194,65 @@ export interface MLXDriver {
     filePath: string,
     callback: (err: Error | null, result: RawSafetensorsResult | null) => void
   ): void
+
+  sigmoid (a: NativeArrayHandle): NativeArrayHandle
+  tanh (a: NativeArrayHandle): NativeArrayHandle
+  erf (a: NativeArrayHandle): NativeArrayHandle
+  tril (a: NativeArrayHandle, k: number): NativeArrayHandle
+  triu (a: NativeArrayHandle, k: number): NativeArrayHandle
+  fastRmsNorm (
+    x: NativeArrayHandle,
+    weight: NativeArrayHandle | null,
+    eps: number
+  ): NativeArrayHandle
+  fastLayerNorm (
+    x: NativeArrayHandle,
+    weight: NativeArrayHandle | null,
+    bias: NativeArrayHandle | null,
+    eps: number
+  ): NativeArrayHandle
+  fastRope (
+    x: NativeArrayHandle,
+    dims: number,
+    traditional: boolean,
+    base: number | null,
+    scale: number,
+    offset: number | NativeArrayHandle,
+    freqs: NativeArrayHandle | null
+  ): NativeArrayHandle
+  fastScaledDotProductAttention (
+    q: NativeArrayHandle,
+    k: NativeArrayHandle,
+    v: NativeArrayHandle,
+    scale: number,
+    maskMode: '' | 'causal' | 'array',
+    mask: NativeArrayHandle | null
+  ): NativeArrayHandle
+  quantize (
+    w: NativeArrayHandle,
+    groupSize: number,
+    bits: number,
+    mode: string
+  ): NativeArrayHandle[]
+  dequantize (
+    w: NativeArrayHandle,
+    scales: NativeArrayHandle,
+    biases: NativeArrayHandle | null,
+    groupSize: number,
+    bits: number,
+    dtypeCode: number | null,
+    mode: string
+  ): NativeArrayHandle
+  quantizedMatmul (
+    x: NativeArrayHandle,
+    w: NativeArrayHandle,
+    scales: NativeArrayHandle,
+    biases: NativeArrayHandle | null,
+    transpose: boolean,
+    groupSize: number,
+    bits: number,
+    mode: string
+  ): NativeArrayHandle
 }
 
 declare const driver: MLXDriver
