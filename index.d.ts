@@ -300,6 +300,8 @@ export declare class MLXArray extends MLXResource {
   norm (options?: NormOptions | number | readonly number[]): MLXArray
   argmax (options?: ArgReductionOptions | number): MLXArray
   argmin (options?: ArgReductionOptions | number): MLXArray
+  /** Acts as identity in forward pass while blocking reverse/forward autograd gradient flow. */
+  stopGradient (): MLXArray
   matmul (other: MLXArray): MLXArray
   softmax (options?: SoftmaxOptions | number): MLXArray
   logSoftmax (options?: SoftmaxOptions | number): MLXArray
@@ -1321,3 +1323,135 @@ export declare function linalgCross (
   b: MLXArray,
   options?: AxisOption | number
 ): MLXArray
+
+// ============================================================================
+// v0.4: AUTOGRAD, PARAMETER TREES & FUNCTION TRANSFORMS
+// ============================================================================
+
+/** Opaque structural descriptor produced by `treeFlatten()` and consumed by `treeUnflatten()`. */
+export interface TreeDef {
+  readonly numLeaves: number
+  readonly key: string
+}
+
+export interface TreeFlattenResult {
+  /** Flat DFS list of `MLXArray` tensor leaves extracted from `tree`. */
+  leaves: MLXArray[]
+  /** Structural blueprint for reconstructing a matching tree via `treeUnflatten()`. */
+  treedef: TreeDef
+}
+
+/** Mixin properties attached to callable transform runners (`valueAndGrad`, `grad`, `checkpoint`). */
+export interface DisposableTransformCallable<Fn extends (...args: any[]) => any> {
+  (...args: Parameters<Fn>): ReturnType<Fn>
+  readonly disposed: boolean
+  readonly available: boolean
+  /** Releases underlying native C/C++ transform closures; returns `true` on first call, `false` thereafter. */
+  dispose (): boolean
+  [Symbol.dispose] (): void
+}
+
+export interface GradOptions {
+  /** Differentiated argument index (`0` default) or array of argument indices (e.g. `[0, 1]`). */
+  argnums?: number | readonly number[] | Int32Array | null
+  /** When `true`, `fn` returns `[loss, aux]` (`0D` scalar `loss` plus arbitrary `aux` tensor/tree/metadata). */
+  hasAux?: boolean
+}
+
+/** Extracts all `MLXArray` leaves from an arbitrary nested plain-object / array parameter tree. */
+export declare function treeFlatten (tree: unknown): TreeFlattenResult
+
+/** Reconstructs a nested parameter tree from `treedef` and a flat `leaves` list of matching length. */
+export declare function treeUnflatten<T = unknown> (treedef: TreeDef, leaves: readonly MLXArray[]): T
+
+/** Maps `fn` across corresponding `MLXArray` leaves of one or more structurally identical parameter trees. */
+export declare function treeMap<T = unknown> (
+  fn: (...leaves: MLXArray[]) => MLXArray,
+  tree: T,
+  ...restTrees: T[]
+): T
+
+/** Acts as identity in the forward pass while stopping gradient propagation through `a` during autograd. */
+export declare function stopGradient (a: MLXArray): MLXArray
+
+/** Reverse-mode Vector-Jacobian Product (`[output, vjpGrad]` for single tensor or `[outputs, vjps]` for `MLXArray[]`). */
+export declare function vjp (
+  fn: (primal: MLXArray) => MLXArray,
+  primals: MLXArray,
+  cotangents: MLXArray
+): [MLXArray, MLXArray]
+export declare function vjp (
+  fn: (...primals: MLXArray[]) => MLXArray | MLXArray[],
+  primals: readonly MLXArray[],
+  cotangents: readonly MLXArray[]
+): [MLXArray[], MLXArray[]]
+
+/** Forward-mode Jacobian-Vector Product (`[output, jvpTangent]` for single tensor or `[outputs, jvps]` for `MLXArray[]`). */
+export declare function jvp (
+  fn: (primal: MLXArray) => MLXArray,
+  primals: MLXArray,
+  tangents: MLXArray
+): [MLXArray, MLXArray]
+export declare function jvp (
+  fn: (...primals: MLXArray[]) => MLXArray | MLXArray[],
+  primals: readonly MLXArray[],
+  tangents: readonly MLXArray[]
+): [MLXArray[], MLXArray[]]
+
+/**
+ * Returns a callable, `using`-disposable function computing both the `0D` scalar loss (plus optional `aux` when
+ * `{ hasAux: true }`) and structured gradients matching the differentiated argument tree(s).
+ */
+export declare function valueAndGrad<P, Rest extends unknown[], Aux> (
+  fn: (params: P, ...rest: Rest) => [MLXArray, Aux],
+  options: { argnums?: number | null; hasAux: true }
+): DisposableTransformCallable<(params: P, ...rest: Rest) => [[MLXArray, Aux], P]>
+export declare function valueAndGrad<Args extends unknown[], Aux> (
+  fn: (...args: Args) => [MLXArray, Aux],
+  options: { argnums: readonly number[] | Int32Array; hasAux: true }
+): DisposableTransformCallable<(...args: Args) => [[MLXArray, Aux], unknown[]]>
+export declare function valueAndGrad<P, Rest extends unknown[]> (
+  fn: (params: P, ...rest: Rest) => MLXArray,
+  options?: { argnums?: number | null; hasAux?: false } | number | null
+): DisposableTransformCallable<(params: P, ...rest: Rest) => [MLXArray, P]>
+export declare function valueAndGrad<Args extends unknown[]> (
+  fn: (...args: Args) => MLXArray,
+  options: { argnums: readonly number[] | Int32Array; hasAux?: false } | readonly number[] | Int32Array
+): DisposableTransformCallable<(...args: Args) => [MLXArray, unknown[]]>
+export declare function valueAndGrad (
+  fn: (...args: any[]) => any,
+  options?: GradOptions | number | readonly number[] | Int32Array | null
+): DisposableTransformCallable<(...args: any[]) => any>
+
+/**
+ * Returns a callable, `using`-disposable function computing structured gradients of a `0D` scalar loss
+ * (or `[grads, aux]` when `{ hasAux: true }`) matching the differentiated argument tree(s).
+ */
+export declare function grad<P, Rest extends unknown[], Aux> (
+  fn: (params: P, ...rest: Rest) => [MLXArray, Aux],
+  options: { argnums?: number | null; hasAux: true }
+): DisposableTransformCallable<(params: P, ...rest: Rest) => [P, Aux]>
+export declare function grad<Args extends unknown[], Aux> (
+  fn: (...args: Args) => [MLXArray, Aux],
+  options: { argnums: readonly number[] | Int32Array; hasAux: true }
+): DisposableTransformCallable<(...args: Args) => [unknown[], Aux]>
+export declare function grad<P, Rest extends unknown[]> (
+  fn: (params: P, ...rest: Rest) => MLXArray,
+  options?: { argnums?: number | null; hasAux?: false } | number | null
+): DisposableTransformCallable<(params: P, ...rest: Rest) => P>
+export declare function grad<Args extends unknown[]> (
+  fn: (...args: Args) => MLXArray,
+  options: { argnums: readonly number[] | Int32Array; hasAux?: false } | readonly number[] | Int32Array
+): DisposableTransformCallable<(...args: Args) => unknown[]>
+export declare function grad (
+  fn: (...args: any[]) => any,
+  options?: GradOptions | number | readonly number[] | Int32Array | null
+): DisposableTransformCallable<(...args: any[]) => any>
+
+/**
+ * Gradient activation checkpointing: discards intermediate activations inside `fn` after the forward pass
+ * and recomputes them during reverse-mode autograd (`vjp` / `valueAndGrad` / `grad`) to save Unified Memory.
+ */
+export declare function checkpoint<Fn extends (...args: any[]) => any> (
+  fn: Fn
+): DisposableTransformCallable<Fn>

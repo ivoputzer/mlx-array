@@ -121,6 +121,15 @@ import {
   linalgCholesky,
   linalgSolve,
   linalgCross,
+  treeFlatten,
+  treeUnflatten,
+  treeMap,
+  stopGradient,
+  vjp,
+  jvp,
+  valueAndGrad,
+  grad,
+  checkpoint,
   type DTypeName,
   type RoundOptions,
   type Fft2Options,
@@ -128,6 +137,9 @@ import {
   type GatherQmmOptions,
   type FastMetalKernelSpec,
   type FastMetalKernelExecuteConfig,
+  type TreeFlattenResult,
+  type GradOptions,
+  type DisposableTransformCallable,
   type TopKResult,
   type QuantizedResult,
   type ComplexSpectrumPair,
@@ -460,6 +472,61 @@ async function verifyTypes (): Promise<void> {
   if (gqOpts.rhsIndices instanceof MLXArray) gqOpts.rhsIndices.dispose()
   void moeOut1
   void moeOut2
+
+  // v0.4-m1: Autograd, parameter trees & function transforms
+  const paramTree = { loraA: zeros([4, 2]), loraB: ones([2, 4]), scale: 2.0 }
+  const flatTree: TreeFlattenResult = treeFlatten(paramTree)
+  const rebuiltTree = treeUnflatten<typeof paramTree>(flatTree.treedef, flatTree.leaves)
+  const mappedTree = treeMap((p, g) => add(p, g), paramTree, rebuiltTree)
+  using stopped1: MLXArray = stopGradient(a)
+  using stopped2: MLXArray = a.stopGradient()
+
+  const [vjpOut1, vjpGrad1]: [MLXArray, MLXArray] = vjp(x => mul(x, x), a, ones([2, 3]))
+  const [vjpOuts, vjpGrads]: [MLXArray[], MLXArray[]] = vjp((x, y) => add(x, y), [a, c], [ones([2, 3]), ones([2, 3])])
+  const [jvpOut1, jvpTan1]: [MLXArray, MLXArray] = jvp(x => mul(x, x), a, ones([2, 3]))
+  const [jvpOuts, jvpTans]: [MLXArray[], MLXArray[]] = jvp((x, y) => [add(x, y)], [a, c], [ones([2, 3]), ones([2, 3])])
+
+  const gOpts: GradOptions = { argnums: 0, hasAux: false }
+  using vagTree = valueAndGrad((p: typeof paramTree, x: MLXArray) => sum(matmul(x, matmul(p.loraA, p.loraB))), gOpts)
+  const [lossVal, treeGrads] = vagTree(mappedTree, ones([2, 4]))
+  const isVagDisposed: boolean = vagTree.disposed
+
+  using vagAux = valueAndGrad(
+    (p: { w: MLXArray }) => [sum(p.w), { norm: norm(p.w) }] as [MLXArray, { norm: MLXArray }],
+    { hasAux: true }
+  )
+  const [[lossAux, auxObj], gradsAux] = vagAux({ w: ones([3, 3]) })
+
+  using gradFn: DisposableTransformCallable<(x: MLXArray) => MLXArray> = grad((x: MLXArray) => sum(x))
+  using dx: MLXArray = gradFn(a)
+  using gradAuxFn = grad((x: MLXArray) => [sum(x), mean(x)] as [MLXArray, MLXArray], { hasAux: true })
+  const [dx2, auxMean] = gradAuxFn(a)
+
+  using ckptBlock = checkpoint((x: MLXArray, w: MLXArray) => silu(matmul(x, w)))
+  using ckptOut: MLXArray = ckptBlock(ones([2, 4]), ones([4, 4]))
+
+  paramTree.loraA.dispose()
+  paramTree.loraB.dispose()
+  mappedTree.loraA.dispose()
+  mappedTree.loraB.dispose()
+  vjpOut1.dispose()
+  vjpGrad1.dispose()
+  for (const t of [...vjpOuts, ...vjpGrads, ...jvpOuts, ...jvpTans]) t.dispose()
+  jvpOut1.dispose()
+  jvpTan1.dispose()
+  lossVal.dispose()
+  treeGrads.loraA.dispose()
+  treeGrads.loraB.dispose()
+  lossAux.dispose()
+  auxObj.norm.dispose()
+  gradsAux.w.dispose()
+  dx2.dispose()
+  auxMean.dispose()
+  void stopped1
+  void stopped2
+  void isVagDisposed
+  void dx
+  void ckptOut
 
   // @ts-expect-error float64 is intentionally rejected at compile-time
   zeros([2, 2], { dtype: 'float64' })
