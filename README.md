@@ -299,4 +299,4 @@ console.log(spec.shape) // [ 101, 201 ]
 
 ## License
 
-[MIT](./LICENSE) — see [NOTICE](./NOTICE) for third-party attributions covering statically linked MLX components.
+[MIT](./LICENSE) and [NOTICE](./NOTICE) for third-party attributions covering statically linked MLX components.
