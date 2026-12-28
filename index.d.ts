@@ -738,6 +738,28 @@ export declare function fastScaledDotProductAttention (
   options?: FastSdpaOptions
 ): MLXArray
 
+export type GroupNormLayout = 'NHWC' | 'NCHW' | 'NLC' | 'NCL' | 'NC'
+
+export interface GroupNormOptions {
+  /** Number of channel groups (`32` default; must divide channel count `C`). */
+  numGroups?: number
+  /** Numerical stability epsilon (`1e-5` default). */
+  eps?: number
+  /** Channel/spatial layout: `'NHWC'` (4D default), `'NCHW'` (4D), `'NLC'` (3D default), `'NCL'` (3D), or `'NC'` (2D). */
+  layout?: GroupNormLayout
+}
+
+/**
+ * Pure-GPU Group Normalization over 2D, 3D (`'NLC'` / `'NCL'`), or 4D (`'NHWC'` / `'NCHW'`) tensors,
+ * backed by fused Metal `fastLayerNorm` (`float32` variance accumulation) inside `tidy()`.
+ */
+export declare function groupNorm (
+  x: MLXArray,
+  weight?: MLXArray | GroupNormOptions | null,
+  bias?: MLXArray | null,
+  options?: GroupNormOptions
+): MLXArray
+
 /** Quantizes a floating-point 2D+ weight matrix into packed `uint32` weights, `scales`, and `biases`. */
 export declare function quantize (w: MLXArray, options?: QuantizeOptions): QuantizedResult
 
@@ -897,8 +919,10 @@ export interface StftMagnitudeOptions {
 
 export type Conv1dLayout = 'NLC' | 'NCL'
 export type Conv1dWeightLayout = 'OKI' | 'OIK'
+export type ConvTranspose1dWeightLayout = 'OKI' | 'OIK' | 'IOK'
 export type Conv2dLayout = 'NHWC' | 'NCHW'
 export type Conv2dWeightLayout = 'OHWI' | 'OIHW'
+export type ConvTranspose2dWeightLayout = 'OHWI' | 'OIHW' | 'IOHW'
 
 export interface Conv1dOptions {
   stride?: number | readonly [number] | Int32Array
@@ -956,6 +980,59 @@ export declare function conv2d (
   input: MLXArray,
   weight: MLXArray,
   options?: Conv2dOptions
+): MLXArray
+
+export interface ConvTranspose1dOptions {
+  stride?: number | readonly [number] | Int32Array
+  padding?: number | readonly [number] | Int32Array
+  dilation?: number | readonly [number] | Int32Array
+  outputPadding?: number | readonly [number] | Int32Array
+  groups?: number
+  bias?: MLXArray | null
+  /** Input/output tensor layout: MLX-native `'NLC'` (`[N, L, C]`, default) or `'NCL'` (`[N, C, L]`). */
+  layout?: Conv1dLayout
+  /** Weight tensor layout: MLX-native `'OKI'` (`[C_out, K, C_in/groups]`, default), `'OIK'`, or PyTorch `'IOK'` (`[C_in, C_out/groups, K]`). */
+  weightLayout?: ConvTranspose1dWeightLayout
+}
+
+export interface ConvTranspose2dOptions {
+  stride?: number | readonly [number, number] | Int32Array
+  padding?: number | readonly [number, number] | Int32Array
+  dilation?: number | readonly [number, number] | Int32Array
+  outputPadding?: number | readonly [number, number] | Int32Array
+  groups?: number
+  bias?: MLXArray | null
+  /** Input/output tensor layout: MLX-native `'NHWC'` (`[N, H, W, C]`, default) or `'NCHW'` (`[N, C, H, W]`). */
+  layout?: Conv2dLayout
+  /** Weight tensor layout: MLX-native `'OHWI'` (`[C_out, Kh, Kw, C_in/groups]`, default), `'OIHW'`, or PyTorch `'IOHW'` (`[C_in, C_out/groups, Kh, Kw]`). */
+  weightLayout?: ConvTranspose2dWeightLayout
+}
+
+export interface UpsampleNearest2dOptions {
+  /** Spatial upsampling factor (`2` default) or `[scaleH, scaleW]` integer tuple. */
+  scaleFactor?: number | readonly [number, number] | Int32Array
+  /** Input/output 4D spatial layout: `'NHWC'` (default) or `'NCHW'`. */
+  layout?: Conv2dLayout
+}
+
+/** 1D transposed convolution (audio vocoder upsampling) over 3D `'NLC'` or `'NCL'` tensors. */
+export declare function convTranspose1d (
+  input: MLXArray,
+  weight: MLXArray,
+  options?: ConvTranspose1dOptions
+): MLXArray
+
+/** 2D spatial transposed convolution over 4D `'NHWC'` or `'NCHW'` tensors. */
+export declare function convTranspose2d (
+  input: MLXArray,
+  weight: MLXArray,
+  options?: ConvTranspose2dOptions
+): MLXArray
+
+/** Pure-GPU 2D nearest-neighbor spatial upsampling (`'NHWC'` or `'NCHW'`) inside `tidy()`. */
+export declare function upsampleNearest2d (
+  input: MLXArray,
+  options?: UpsampleNearest2dOptions
 ): MLXArray
 
 // ============================================================================

@@ -547,6 +547,132 @@ static napi_value Export_Conv2d(napi_env env, napi_callback_info info) {
   return WrapMLXArray(env, out);
 }
 
+// driver.convTranspose1d(input, weight, stride, padding, dilation, outputPadding, groups) -> MLXArray handle
+static napi_value Export_ConvTranspose1d(napi_env env, napi_callback_info info) {
+  napi_value args[7];
+  if (!GetArgs(env, info, 7, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array input, weight;
+  if (!ExtractMLXArray(env, args[0], &input)) return NULL;
+  if (!ExtractMLXArray(env, args[1], &weight)) return NULL;
+
+  int32_t stride = 1;
+  int32_t padding = 0;
+  int32_t dilation = 1;
+  int32_t out_pad = 0;
+  int32_t groups = 1;
+  if (napi_get_value_int32(env, args[2], &stride) != napi_ok ||
+      napi_get_value_int32(env, args[3], &padding) != napi_ok ||
+      napi_get_value_int32(env, args[4], &dilation) != napi_ok ||
+      napi_get_value_int32(env, args[5], &out_pad) != napi_ok ||
+      napi_get_value_int32(env, args[6], &groups) != napi_ok) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "convTranspose1d requires integer stride, padding, dilation, outputPadding, and groups"
+    );
+  }
+  if (stride <= 0 || padding < 0 || dilation <= 0 || out_pad < 0 || groups <= 0) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "convTranspose1d requires positive stride/dilation/groups and non-negative padding/outputPadding"
+    );
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_conv_transpose1d(
+    &out,
+    input,
+    weight,
+    (int)stride,
+    (int)padding,
+    (int)dilation,
+    (int)out_pad,
+    (int)groups,
+    g_gpu_stream
+  );
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+// driver.convTranspose2d(input, weight, strideH, strideW, padH, padW, dilH, dilW, outPadH, outPadW, groups) -> MLXArray handle
+static napi_value Export_ConvTranspose2d(napi_env env, napi_callback_info info) {
+  napi_value args[11];
+  if (!GetArgs(env, info, 11, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array input, weight;
+  if (!ExtractMLXArray(env, args[0], &input)) return NULL;
+  if (!ExtractMLXArray(env, args[1], &weight)) return NULL;
+
+  int32_t stride_h = 1, stride_w = 1;
+  int32_t pad_h = 0, pad_w = 0;
+  int32_t dil_h = 1, dil_w = 1;
+  int32_t out_pad_h = 0, out_pad_w = 0;
+  int32_t groups = 1;
+  if (napi_get_value_int32(env, args[2], &stride_h) != napi_ok ||
+      napi_get_value_int32(env, args[3], &stride_w) != napi_ok ||
+      napi_get_value_int32(env, args[4], &pad_h) != napi_ok ||
+      napi_get_value_int32(env, args[5], &pad_w) != napi_ok ||
+      napi_get_value_int32(env, args[6], &dil_h) != napi_ok ||
+      napi_get_value_int32(env, args[7], &dil_w) != napi_ok ||
+      napi_get_value_int32(env, args[8], &out_pad_h) != napi_ok ||
+      napi_get_value_int32(env, args[9], &out_pad_w) != napi_ok ||
+      napi_get_value_int32(env, args[10], &groups) != napi_ok) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "convTranspose2d requires integer stride, padding, dilation, outputPadding, and groups"
+    );
+  }
+  if (stride_h <= 0 || stride_w <= 0 ||
+      pad_h < 0 || pad_w < 0 ||
+      dil_h <= 0 || dil_w <= 0 ||
+      out_pad_h < 0 || out_pad_w < 0 ||
+      groups <= 0) {
+    return ThrowMLXError(
+      env,
+      "MLX_ERR_INVALID_ARG",
+      "convTranspose2d requires positive stride/dilation/groups and non-negative padding/outputPadding"
+    );
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_conv_transpose2d(
+    &out,
+    input,
+    weight,
+    (int)stride_h,
+    (int)stride_w,
+    (int)pad_h,
+    (int)pad_w,
+    (int)dil_h,
+    (int)dil_w,
+    (int)out_pad_h,
+    (int)out_pad_w,
+    (int)groups,
+    g_gpu_stream
+  );
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
 napi_status RegisterFftConvExports(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
     MLX_METHOD("rfft", Export_Rfft),
@@ -555,7 +681,9 @@ napi_status RegisterFftConvExports(napi_env env, napi_value exports) {
     MLX_METHOD("asStrided", Export_AsStrided),
     MLX_METHOD("stftPad", Export_StftPad),
     MLX_METHOD("conv1d", Export_Conv1d),
-    MLX_METHOD("conv2d", Export_Conv2d)
+    MLX_METHOD("conv2d", Export_Conv2d),
+    MLX_METHOD("convTranspose1d", Export_ConvTranspose1d),
+    MLX_METHOD("convTranspose2d", Export_ConvTranspose2d)
   };
   return napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 }

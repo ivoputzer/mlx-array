@@ -36,7 +36,8 @@ import {
   fastRmsNorm,
   fastLayerNorm,
   fastRope,
-  fastScaledDotProductAttention
+  fastScaledDotProductAttention,
+  groupNorm
 } from '../../lib/fast.js'
 import {
   quantize,
@@ -501,6 +502,140 @@ describe('native Metal fused Transformer kernels, activations & affine quantizat
         if (r && r.available) r.dispose()
       }
       clearCache()
+    }
+  })
+
+  it('matches NCHW and transpose([0, 2, 3, 1]) NHWC groupNorm within 1e-5 (and float16/bfloat16 tolerances) plus 3D NCL/NLC parity', () => {
+    const N = 2
+    const C = 16
+    const H = 6
+    const W = 5
+    const numGroups = 4
+    const eps = 1e-5
+
+    const rawNchw = Float32Array.from({ length: N * C * H * W }, (_, i) => Math.sin(i * 0.17) * 2.5 + (i % 7) * 0.15)
+    const rawW = Float32Array.from({ length: C }, (_, i) => 0.75 + i * 0.05)
+    const rawB = Float32Array.from({ length: C }, (_, i) => -0.3 + i * 0.04)
+
+    // Analytical float32 NCHW GroupNorm reference
+    const refNchw = new Float32Array(N * C * H * W)
+    const cPerG = C / numGroups
+    const groupElems = cPerG * H * W
+    for (let n = 0; n < N; n++) {
+      for (let g = 0; g < numGroups; g++) {
+        let sumVal = 0
+        for (let cg = 0; cg < cPerG; cg++) {
+          const c = g * cPerG + cg
+          for (let hw = 0; hw < H * W; hw++) {
+            sumVal += rawNchw[((n * C + c) * H * W) + hw]
+          }
+        }
+        const meanVal = sumVal / groupElems
+        let varSum = 0
+        for (let cg = 0; cg < cPerG; cg++) {
+          const c = g * cPerG + cg
+          for (let hw = 0; hw < H * W; hw++) {
+            const d = rawNchw[((n * C + c) * H * W) + hw] - meanVal
+            varSum += d * d
+          }
+        }
+        const invStd = 1 / Math.sqrt(varSum / groupElems + eps)
+        for (let cg = 0; cg < cPerG; cg++) {
+          const c = g * cPerG + cg
+          for (let hw = 0; hw < H * W; hw++) {
+            const idx = ((n * C + c) * H * W) + hw
+            refNchw[idx] = (rawNchw[idx] - meanVal) * invStd * rawW[c] + rawB[c]
+          }
+        }
+      }
+    }
+
+    // 1. float32 NCHW vs NHWC (transpose([0, 2, 3, 1])) within 1e-5
+    {
+      using xNchw = array(rawNchw, [N, C, H, W], { dtype: 'float32' })
+      using xNhwc = transpose(xNchw, [0, 2, 3, 1])
+      using w = array(rawW, [C], { dtype: 'float32' })
+      using b = array(rawB, [C], { dtype: 'float32' })
+
+      using yNchw = groupNorm(xNchw, w, b, { numGroups, eps, layout: 'NCHW' })
+      using yNhwc = groupNorm(xNhwc, w, b, { numGroups, eps, layout: 'NHWC' })
+      using yNhwcAsNchw = transpose(yNhwc, [0, 3, 1, 2])
+
+      assertAllClose(Array.from(yNchw.toTypedArray()), Array.from(refNchw), 1e-5, 'groupNorm float32 vs analytical')
+      assertAllClose(
+        Array.from(yNchw.toTypedArray()),
+        Array.from(yNhwcAsNchw.toTypedArray()),
+        1e-5,
+        'groupNorm float32 NCHW vs NHWC'
+      )
+    }
+
+    // 2. float16 & bfloat16 NCHW vs NHWC parity
+    for (const [dtype, tol] of [['float16', 5e-3], ['bfloat16', 3e-2]]) {
+      using xNchw = array(rawNchw, [N, C, H, W], { dtype })
+      using xNhwc = transpose(xNchw, [0, 2, 3, 1])
+      using w = array(rawW, [C], { dtype })
+      using b = array(rawB, [C], { dtype })
+
+      using yNchw = groupNorm(xNchw, w, b, { numGroups, eps, layout: 'NCHW' })
+      using yNhwc = groupNorm(xNhwc, w, b, { numGroups, eps, layout: 'NHWC' })
+      assert.equal(yNchw.dtype, dtype)
+      assert.equal(yNhwc.dtype, dtype)
+      using yNhwcAsNchw = transpose(yNhwc, [0, 3, 1, 2])
+
+      assertAllClose(
+        Array.from(yNchw.toFloat32Array()),
+        Array.from(yNhwcAsNchw.toFloat32Array()),
+        tol,
+        `groupNorm ${dtype} NCHW vs NHWC`
+      )
+    }
+
+    // 3. 3D audio vocoder NCL vs NLC parity
+    {
+      using xNcl = array(rawNchw.slice(0, N * C * 15), [N, C, 15], { dtype: 'float32' })
+      using xNlc = transpose(xNcl, [0, 2, 1])
+      using w = array(rawW, [C])
+      using b = array(rawB, [C])
+      using yNcl = groupNorm(xNcl, w, b, { numGroups, eps, layout: 'NCL' })
+      using yNlc = groupNorm(xNlc, w, b, { numGroups, eps, layout: 'NLC' })
+      using yNlcAsNcl = transpose(yNlc, [0, 2, 1])
+      assertAllClose(Array.from(yNcl.toTypedArray()), Array.from(yNlcAsNcl.toTypedArray()), 1e-5, 'groupNorm 3D NCL vs NLC')
+    }
+  })
+
+  it('round-trips 6-bit affine quantization (quantize, dequantize, and quantizedMatmul) accurately on Metal GPU', () => {
+    const M = 4
+    const K = 128
+    const N = 32
+    const xRaw = Float32Array.from({ length: M * K }, (_, i) => Math.sin(i * 0.09) * 0.5)
+    const wRaw = Float32Array.from({ length: N * K }, (_, i) => Math.cos(i * 0.05) * 0.4)
+
+    using x = array(xRaw, [M, K], { dtype: 'float32' })
+    using w = array(wRaw, [N, K], { dtype: 'float32' })
+
+    const q6 = quantize(w, { groupSize: 64, bits: 6, mode: 'affine' })
+    try {
+      // 128 * 6 / 32 = 24 uint32 words per row
+      assert.deepEqual(q6.weights.shape, [N, 24])
+      assert.deepEqual(q6.scales.shape, [N, 2])
+      assert.deepEqual(q6.biases.shape, [N, 2])
+
+      using dq = dequantize(q6.weights, q6.scales, q6.biases, { groupSize: 64, bits: 6, dtype: 'float32' })
+      assertAllClose(Array.from(dq.toTypedArray()), Array.from(wRaw), 2e-2, '6-bit affine dequantize accuracy')
+
+      using qmmOut = quantizedMatmul(x, q6.weights, q6.scales, q6.biases, {
+        transpose: true,
+        groupSize: 64,
+        bits: 6
+      })
+      using refOut = matmul(x, transpose(dq))
+      assert.deepEqual(qmmOut.shape, [M, N])
+      assertAllClose(Array.from(qmmOut.toTypedArray()), Array.from(refOut.toTypedArray()), 1e-3, '6-bit quantizedMatmul parity')
+    } finally {
+      q6.weights.dispose()
+      q6.scales.dispose()
+      q6.biases.dispose()
     }
   })
 })

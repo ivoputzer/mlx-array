@@ -382,6 +382,28 @@ export interface MLXDriver {
     dilW: number,
     groups: number
   ): NativeArrayHandle
+  convTranspose1d (
+    input: NativeArrayHandle,
+    weight: NativeArrayHandle,
+    stride: number,
+    padding: number,
+    dilation: number,
+    outputPadding: number,
+    groups: number
+  ): NativeArrayHandle
+  convTranspose2d (
+    input: NativeArrayHandle,
+    weight: NativeArrayHandle,
+    strideH: number,
+    strideW: number,
+    padH: number,
+    padW: number,
+    dilH: number,
+    dilW: number,
+    outPadH: number,
+    outPadW: number,
+    groups: number
+  ): NativeArrayHandle
 
   sort (a: NativeArrayHandle, axis: number | null): NativeArrayHandle
   argsort (a: NativeArrayHandle, axis: number | null): NativeArrayHandle

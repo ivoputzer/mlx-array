@@ -6,6 +6,7 @@ import {
   MLXError,
   ERR_CODES,
   zeros,
+  ones,
   tidy,
   asyncTidy
 } from '../../index.js'
@@ -21,7 +22,8 @@ import {
   fastRmsNorm,
   fastLayerNorm,
   fastRope,
-  fastScaledDotProductAttention
+  fastScaledDotProductAttention,
+  groupNorm
 } from '../../lib/fast.js'
 import {
   quantize,
@@ -66,11 +68,19 @@ function installFastQuantMock () {
   mock.method(driver, 'arrayNbytes', h => live(h).shape.reduce((a, b) => a * b, 1) * 4)
 
   mock.method(driver, 'zeros', (s, c) => make(Array.from(s), c))
+  mock.method(driver, 'ones', (s, c) => make(Array.from(s), c))
   mock.method(driver, 'fromTypedArray', (_v, s, _sc, tc) => make(Array.from(s), tc))
   mock.method(driver, 'fromScalarFloat', (_v, c) => make([], c))
   mock.method(driver, 'fromScalarInt', (_v, c) => make([], c))
   mock.method(driver, 'fromScalarBool', (_v, c) => make([], c))
   mock.method(driver, 'astype', (h, tc) => make(live(h).shape, tc))
+  mock.method(driver, 'reshape', (h, s) => make(Array.from(s), live(h).dtypeCode))
+  mock.method(driver, 'contiguous', h => make([...live(h).shape], live(h).dtypeCode))
+  mock.method(driver, 'transpose', (h, axes) => {
+    const e = live(h)
+    const outShape = axes ? Array.from(axes).map(i => e.shape[i]) : [...e.shape].reverse()
+    return make(outShape, e.dtypeCode)
+  })
 
   mock.method(driver, 'square', h => make(live(h).shape, live(h).dtypeCode))
   for (const op of ['sigmoid', 'tanh', 'erf']) {
@@ -632,5 +642,60 @@ describe('fast kernels, activations & affine quantization unit tests (mocked dri
     q.weights.dispose()
     q.scales.dispose()
     q.biases.dispose()
+  })
+
+  it('routes groupNorm across 4D (NHWC/NCHW), 3D (NLC/NCL), and 2D (NC) with zero leaked intermediates and strict validation', () => {
+    const { calls, countAlive } = installFastQuantMock()
+
+    using xNhwc = zeros([2, 8, 8, 32])
+    using xNchw = zeros([2, 32, 8, 8])
+    using xNlc = zeros([2, 16, 32])
+    using xNcl = zeros([2, 32, 16])
+    using xNc = zeros([2, 32])
+    using w = ones([32])
+    using b = zeros([32])
+
+    const base = countAlive()
+    using yNhwc = groupNorm(xNhwc, w, b, { numGroups: 8, eps: 1e-6, layout: 'NHWC' })
+    assert.deepEqual(yNhwc.shape, [2, 8, 8, 32])
+    assert.equal(countAlive(), base + 1, 'groupNorm NHWC leaked intermediates')
+
+    using yNchw = groupNorm(xNchw, w, b, { numGroups: 8, layout: 'NCHW' })
+    assert.deepEqual(yNchw.shape, [2, 32, 8, 8])
+    assert.equal(countAlive(), base + 2, 'groupNorm NCHW leaked intermediates')
+
+    // 2-arg options shorthand (null weight/bias)
+    using yShorthand = groupNorm(xNhwc, { numGroups: 4, eps: 1e-5 })
+    assert.deepEqual(yShorthand.shape, [2, 8, 8, 32])
+    assert.equal(countAlive(), base + 3)
+
+    // 3D NLC + NCL and 2D NC
+    using yNlc = groupNorm(xNlc, w, b, { numGroups: 8 })
+    assert.deepEqual(yNlc.shape, [2, 16, 32])
+    using yNcl = groupNorm(xNcl, w, b, { numGroups: 8, layout: 'NCL' })
+    assert.deepEqual(yNcl.shape, [2, 32, 16])
+    using yNc = groupNorm(xNc, w, b, { numGroups: 8 })
+    assert.deepEqual(yNc.shape, [2, 32])
+    assert.equal(countAlive(), base + 6)
+    assert.ok(calls.some(c => c.op === 'fastLayerNorm' && c.hasWeight === false && c.hasBias === false))
+
+    // Validation checks
+    using x1d = zeros([32])
+    using x5d = zeros([1, 2, 2, 2, 32])
+    using i32 = zeros([1, 4, 4, 32], { dtype: 'int32' })
+    using badW = ones([16])
+
+    assert.throws(() => groupNorm(x1d), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => groupNorm(x5d), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => groupNorm(i32), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => groupNorm(xNhwc, null, null, { numGroups: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => groupNorm(xNhwc, null, null, { numGroups: 7 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => groupNorm(xNhwc, null, null, { layout: 'NLC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => groupNorm(xNlc, null, null, { layout: 'NHWC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => groupNorm(xNc, null, null, { layout: 'NHWC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => groupNorm(xNhwc, badW, null, { numGroups: 8 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => groupNorm(xNhwc, null, badW, { numGroups: 8 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => groupNorm(xNhwc, null, null, { numGroups: 8, eps: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => groupNorm(xNhwc, null, null, []), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
   })
 })

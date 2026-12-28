@@ -11,7 +11,10 @@ import {
 } from '../../lib/fft.js'
 import {
   conv1d,
-  conv2d
+  conv2d,
+  convTranspose1d,
+  convTranspose2d,
+  upsampleNearest2d
 } from '../../lib/conv.js'
 import {
   MLXError,
@@ -95,6 +98,26 @@ function installFftConvMock () {
     return make(outShape, e.dtypeCode)
   })
 
+  mock.method(driver, 'reshape', (h, shapeArr) => {
+    const e = live(h)
+    const outShape = Array.from(shapeArr)
+    calls.push({ op: 'reshape', inShape: [...e.shape], outShape })
+    return make(outShape, e.dtypeCode)
+  })
+
+  mock.method(driver, 'contiguous', h => {
+    const e = live(h)
+    calls.push({ op: 'contiguous', shape: [...e.shape] })
+    return make([...e.shape], e.dtypeCode)
+  })
+
+  mock.method(driver, 'broadcastTo', (h, shapeArr) => {
+    const e = live(h)
+    const outShape = Array.from(shapeArr)
+    calls.push({ op: 'broadcastTo', inShape: [...e.shape], outShape })
+    return make(outShape, e.dtypeCode)
+  })
+
   mock.method(driver, 'rfft', (aH, n, axis, normCode) => {
     const s = [...live(aH).shape]
     s[axis] = Math.floor(n / 2) + 1
@@ -175,6 +198,50 @@ function installFftConvMock () {
       stride: [sH, sW],
       padding: [pH, pW],
       dilation: [dH, dW],
+      groups,
+      outShape
+    })
+    return make(outShape, inE.dtypeCode)
+  })
+
+  mock.method(driver, 'convTranspose1d', (inH, wtH, stride, padding, dilation, outputPadding, groups) => {
+    const inE = live(inH)
+    const wtE = live(wtH)
+    const [N, L, cIn] = inE.shape
+    const [cOut, K] = wtE.shape
+    const outL = (L - 1) * stride - 2 * padding + dilation * (K - 1) + outputPadding + 1
+    const outShape = [N, outL, cOut]
+    calls.push({
+      op: 'convTranspose1d',
+      inShape: [...inE.shape],
+      wtShape: [...wtE.shape],
+      cIn,
+      stride,
+      padding,
+      dilation,
+      outputPadding,
+      groups,
+      outShape
+    })
+    return make(outShape, inE.dtypeCode)
+  })
+
+  mock.method(driver, 'convTranspose2d', (inH, wtH, sH, sW, pH, pW, dH, dW, opH, opW, groups) => {
+    const inE = live(inH)
+    const wtE = live(wtH)
+    const [N, H, W] = inE.shape
+    const [cOut, kH, kW] = wtE.shape
+    const outH = (H - 1) * sH - 2 * pH + dH * (kH - 1) + opH + 1
+    const outW = (W - 1) * sW - 2 * pW + dW * (kW - 1) + opW + 1
+    const outShape = [N, outH, outW, cOut]
+    calls.push({
+      op: 'convTranspose2d',
+      inShape: [...inE.shape],
+      wtShape: [...wtE.shape],
+      stride: [sH, sW],
+      padding: [pH, pW],
+      dilation: [dH, dW],
+      outputPadding: [opH, opW],
       groups,
       outShape
     })
@@ -509,5 +576,114 @@ describe('Phase 1 Lane C: FFT, STFT & Convolution unit tests (mocked driver)', (
     assert.throws(() => conv2d(x2, w2, { dilation: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
     assert.throws(() => conv2d(x2, w2, { groups: 4 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH) // cOut=6 not div by 4
     assert.throws(() => conv2d(x2, w2, { layout: 'NLC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+  })
+
+  it('executes convTranspose1d, convTranspose2d, and upsampleNearest2d with zero leaked intermediates and full validation', () => {
+    const { calls, countAlive } = installFftConvMock()
+
+    // 1. convTranspose1d: NLC fast-path, NCL + OIK, and PyTorch IOK (groups=1 & groups=2)
+    using x1Nlc = zeros([2, 10, 4])
+    using w1Oki = zeros([6, 4, 4])
+    using w1Oik = zeros([6, 4, 4])
+    using w1Iok1 = zeros([4, 6, 4])
+    using w1IokG2 = zeros([4, 3, 4]) // C_in=4, C_out/2=3 -> C_out=6
+    using b6 = zeros([6])
+    using x1Ncl = zeros([2, 4, 10])
+
+    const base1 = countAlive()
+    using ct1Fast = convTranspose1d(x1Nlc, w1Oki, { stride: 2, padding: 1, outputPadding: 0 })
+    assert.deepEqual(ct1Fast.shape, [2, 20, 6])
+    assert.equal(countAlive(), base1 + 1)
+
+    using ct1Oik = convTranspose1d(x1Ncl, w1Oik, {
+      stride: 2,
+      padding: 1,
+      dilation: 2,
+      outputPadding: 1,
+      bias: b6,
+      layout: 'NCL',
+      weightLayout: 'OIK'
+    })
+    assert.deepEqual(ct1Oik.shape, [2, 6, 24])
+    assert.equal(countAlive(), base1 + 2)
+
+    using ct1Iok1 = convTranspose1d(x1Nlc, w1Iok1, { stride: 2, weightLayout: 'IOK' })
+    assert.deepEqual(ct1Iok1.shape, [2, 22, 6])
+    using ct1IokG2 = convTranspose1d(x1Nlc, w1IokG2, { stride: 2, groups: 2, bias: b6, weightLayout: 'IOK' })
+    assert.deepEqual(ct1IokG2.shape, [2, 22, 6])
+    assert.equal(countAlive(), base1 + 4)
+
+    // 2. convTranspose2d: NHWC fast-path, NCHW + OIHW, and PyTorch IOHW (groups=1 & groups=2)
+    using x2Nhwc = zeros([1, 8, 8, 4])
+    using w2Ohwi = zeros([6, 4, 4, 4])
+    using w2Oihw = zeros([6, 4, 4, 4])
+    using w2Iohw1 = zeros([4, 6, 4, 4])
+    using w2IohwG2 = zeros([4, 3, 4, 4])
+    using x2Nchw = zeros([1, 4, 8, 8])
+
+    const base2 = countAlive()
+    using ct2Fast = convTranspose2d(x2Nhwc, w2Ohwi, { stride: 2, padding: 1 })
+    assert.deepEqual(ct2Fast.shape, [1, 16, 16, 6])
+    assert.equal(countAlive(), base2 + 1)
+
+    using ct2Oihw = convTranspose2d(x2Nchw, w2Oihw, {
+      stride: [2, 3],
+      padding: [1, 1],
+      outputPadding: [0, 1],
+      bias: b6,
+      layout: 'NCHW',
+      weightLayout: 'OIHW'
+    })
+    assert.deepEqual(ct2Oihw.shape, [1, 6, 16, 24])
+    assert.equal(countAlive(), base2 + 2)
+
+    using ct2Iohw1 = convTranspose2d(x2Nhwc, w2Iohw1, { stride: 2, weightLayout: 'IOHW' })
+    assert.deepEqual(ct2Iohw1.shape, [1, 18, 18, 6])
+    using ct2IohwG2 = convTranspose2d(x2Nhwc, w2IohwG2, { stride: 2, groups: 2, bias: b6, weightLayout: 'IOHW' })
+    assert.deepEqual(ct2IohwG2.shape, [1, 18, 18, 6])
+    assert.equal(countAlive(), base2 + 4)
+
+    // 3. upsampleNearest2d: NHWC, NCHW, asymmetric [2, 3], and scaleFactor=1 fresh handle
+    const base3 = countAlive()
+    using upNhwc = upsampleNearest2d(x2Nhwc)
+    assert.deepEqual(upNhwc.shape, [1, 16, 16, 4])
+    using upNchw = upsampleNearest2d(x2Nchw, { scaleFactor: [2, 3], layout: 'NCHW' })
+    assert.deepEqual(upNchw.shape, [1, 4, 16, 24])
+    using upOne = upsampleNearest2d(x2Nhwc, { scaleFactor: 1 })
+    assert.deepEqual(upOne.shape, [1, 8, 8, 4])
+    assert.notEqual(upOne.ref, x2Nhwc.ref)
+    assert.equal(countAlive(), base3 + 3)
+    assert.ok(calls.some(c => c.op === 'convTranspose1d'))
+    assert.ok(calls.some(c => c.op === 'convTranspose2d'))
+
+    // 4. Error validation across convTranspose1d, convTranspose2d, and upsampleNearest2d
+    using int3d = zeros([1, 8, 4], { dtype: 'int32' })
+    using v16 = zeros([16])
+    using x1Tiny = zeros([1, 1, 4])
+    using w1Small = zeros([6, 1, 4])
+    using w2Small = zeros([6, 1, 1, 4])
+    using x2Tiny = zeros([1, 1, 1, 4])
+
+    assert.throws(() => convTranspose1d(int3d, w1Oki), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => convTranspose1d(v16, w1Oki), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => convTranspose1d(x1Nlc, v16), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => convTranspose1d(x1Nlc, w1Oki, { layout: 'NHWC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => convTranspose1d(x1Nlc, w1Oki, { weightLayout: 'BAD' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => convTranspose1d(x1Nlc, w1Oki, { stride: 2, outputPadding: 2 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => convTranspose1d(x1Nlc, w1Oki, { weightLayout: 'IOK' }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => convTranspose1d(x1Tiny, w1Small, { padding: 2 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+
+    assert.throws(() => convTranspose2d(x1Nlc, w2Ohwi), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => convTranspose2d(x2Nhwc, w1Oki), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => convTranspose2d(x2Nhwc, w2Ohwi, { layout: 'NLC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => convTranspose2d(x2Nhwc, w2Ohwi, { weightLayout: 'BAD' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => convTranspose2d(x2Nhwc, w2Ohwi, { stride: 2, outputPadding: [0, 2] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => convTranspose2d(x2Nhwc, w2Ohwi, { weightLayout: 'IOHW' }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => convTranspose2d(x2Tiny, w2Small, { padding: 2 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+
+    assert.throws(() => upsampleNearest2d(x1Nlc), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => upsampleNearest2d(x2Nhwc, { layout: 'NLC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => upsampleNearest2d(x2Nhwc, { scaleFactor: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => upsampleNearest2d(x2Nhwc, [2, 2]), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
   })
 })

@@ -9,17 +9,27 @@ import {
 } from '../../lib/fft.js'
 import {
   conv1d,
-  conv2d
+  conv2d,
+  convTranspose1d,
+  convTranspose2d,
+  upsampleNearest2d
 } from '../../lib/conv.js'
+import {
+  groupNorm,
+  silu
+} from '../../lib/fast.js'
 import {
   isMetalAvailable,
   memorySnapshot,
+  clearCache,
   evalSync,
   evalAsync,
   tidy,
   asyncTidy,
   array,
+  add,
   argmax,
+  reshape,
   transpose
 } from '../../index.js'
 
@@ -402,6 +412,270 @@ describe('Phase 1 Lane C: native Metal GPU FFT, STFT & Convolution verification'
       finalActive,
       baselineActive,
       `Expected 0 B active memory leak after 200 tidy() iterations, got delta ${finalActive - baselineActive} B`
+    )
+  })
+
+  it('matches analytical reference for convTranspose1d, convTranspose2d, and upsampleNearest2d across layouts and PyTorch IOK/IOHW weights', () => {
+    // 1. convTranspose1d analytical reference check (NLC, NCL, OKI, OIK, and PyTorch IOK with groups=2)
+    const N1 = 2
+    const L1 = 5
+    const cIn1 = 4
+    const cOut1 = 6
+    const K1 = 3
+    const groups1 = 2
+    const wCin1 = cIn1 / groups1
+    const cOutPerG1 = cOut1 / groups1
+    const stride1 = 2
+    const pad1 = 1
+    const dil1 = 2
+    const outPad1 = 1
+    const outL1 = (L1 - 1) * stride1 - 2 * pad1 + dil1 * (K1 - 1) + outPad1 + 1
+
+    const in1 = Float32Array.from({ length: N1 * L1 * cIn1 }, (_, i) => ((i % 9) - 4) * 0.25)
+    const wt1Oki = Float32Array.from({ length: cOut1 * K1 * wCin1 }, (_, i) => ((i % 7) - 3) * 0.2)
+    const bias1 = Float32Array.from({ length: cOut1 }, (_, i) => (i - 2) * 0.1)
+
+    const exp1 = new Float32Array(N1 * outL1 * cOut1)
+    for (let n = 0; n < N1; n++) {
+      for (let l = 0; l < outL1; l++) {
+        for (let co = 0; co < cOut1; co++) {
+          exp1[(n * outL1 + l) * cOut1 + co] = bias1[co]
+        }
+      }
+      for (let g = 0; g < groups1; g++) {
+        for (let li = 0; li < L1; li++) {
+          for (let ci = 0; ci < wCin1; ci++) {
+            const xVal = in1[(n * L1 + li) * cIn1 + (g * wCin1 + ci)]
+            for (let co = 0; co < cOutPerG1; co++) {
+              const absCo = g * cOutPerG1 + co
+              for (let k = 0; k < K1; k++) {
+                const lo = li * stride1 - pad1 + k * dil1
+                if (lo >= 0 && lo < outL1) {
+                  const wVal = wt1Oki[(absCo * K1 + k) * wCin1 + ci]
+                  exp1[(n * outL1 + lo) * cOut1 + absCo] += xVal * wVal
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    using x1Nlc = array(in1, [N1, L1, cIn1])
+    using w1OkiT = array(wt1Oki, [cOut1, K1, wCin1])
+    using b1T = array(bias1, [cOut1])
+    using y1Nlc = convTranspose1d(x1Nlc, w1OkiT, {
+      stride: stride1,
+      padding: pad1,
+      dilation: dil1,
+      outputPadding: outPad1,
+      groups: groups1,
+      bias: b1T
+    })
+    assert.deepEqual(y1Nlc.shape, [N1, outL1, cOut1])
+    assertAllClose(y1Nlc.toTypedArray(), exp1, 1e-4)
+
+    // NCL + PyTorch IOK [C_in, C_out / groups, K] grouped weight parity
+    using x1Ncl = transpose(x1Nlc, [0, 2, 1])
+    using w1IokT = tidy(() => {
+      const groupedOki = reshape(w1OkiT, [groups1, cOutPerG1, K1, wCin1])
+      return reshape(transpose(groupedOki, [0, 3, 1, 2]), [cIn1, cOutPerG1, K1])
+    })
+    using y1Ncl = convTranspose1d(x1Ncl, w1IokT, {
+      stride: stride1,
+      padding: pad1,
+      dilation: dil1,
+      outputPadding: outPad1,
+      groups: groups1,
+      bias: b1T,
+      layout: 'NCL',
+      weightLayout: 'IOK'
+    })
+    assert.deepEqual(y1Ncl.shape, [N1, cOut1, outL1])
+    using y1Back = transpose(y1Ncl, [0, 2, 1])
+    assertAllClose(y1Back.toTypedArray(), exp1, 1e-4)
+
+    // 2. convTranspose2d analytical reference check (NHWC, NCHW, OHWI, and PyTorch IOHW with groups=2)
+    const N2 = 1
+    const H2 = 3
+    const W2 = 4
+    const cIn2 = 4
+    const cOut2 = 4
+    const kH = 3
+    const kW = 2
+    const groups2 = 2
+    const wCin2 = cIn2 / groups2
+    const cOutPerG2 = cOut2 / groups2
+    const [sH, sW] = [2, 2]
+    const [pH, pW] = [1, 0]
+    const [dH, dW] = [1, 2]
+    const [opH, opW] = [0, 1]
+    const outH = (H2 - 1) * sH - 2 * pH + dH * (kH - 1) + opH + 1
+    const outW = (W2 - 1) * sW - 2 * pW + dW * (kW - 1) + opW + 1
+
+    const in2 = Float32Array.from({ length: N2 * H2 * W2 * cIn2 }, (_, i) => ((i % 11) - 5) * 0.2)
+    const wt2Ohwi = Float32Array.from({ length: cOut2 * kH * kW * wCin2 }, (_, i) => ((i % 5) - 2) * 0.25)
+    const bias2 = Float32Array.from({ length: cOut2 }, (_, i) => (i - 1.5) * 0.1)
+
+    const exp2 = new Float32Array(N2 * outH * outW * cOut2)
+    for (let n = 0; n < N2; n++) {
+      for (let h = 0; h < outH; h++) {
+        for (let w = 0; w < outW; w++) {
+          for (let co = 0; co < cOut2; co++) {
+            exp2[((n * outH + h) * outW + w) * cOut2 + co] = bias2[co]
+          }
+        }
+      }
+      for (let g = 0; g < groups2; g++) {
+        for (let hi = 0; hi < H2; hi++) {
+          for (let wi = 0; wi < W2; wi++) {
+            for (let ci = 0; ci < wCin2; ci++) {
+              const xVal = in2[((n * H2 + hi) * W2 + wi) * cIn2 + (g * wCin2 + ci)]
+              for (let co = 0; co < cOutPerG2; co++) {
+                const absCo = g * cOutPerG2 + co
+                for (let kh = 0; kh < kH; kh++) {
+                  const ho = hi * sH - pH + kh * dH
+                  if (ho < 0 || ho >= outH) continue
+                  for (let kw = 0; kw < kW; kw++) {
+                    const wo = wi * sW - pW + kw * dW
+                    if (wo < 0 || wo >= outW) continue
+                    const wVal = wt2Ohwi[((absCo * kH + kh) * kW + kw) * wCin2 + ci]
+                    exp2[((n * outH + ho) * outW + wo) * cOut2 + absCo] += xVal * wVal
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    using x2Nhwc = array(in2, [N2, H2, W2, cIn2])
+    using w2OhwiT = array(wt2Ohwi, [cOut2, kH, kW, wCin2])
+    using b2T = array(bias2, [cOut2])
+    using y2Nhwc = convTranspose2d(x2Nhwc, w2OhwiT, {
+      stride: [sH, sW],
+      padding: [pH, pW],
+      dilation: [dH, dW],
+      outputPadding: [opH, opW],
+      groups: groups2,
+      bias: b2T
+    })
+    assert.deepEqual(y2Nhwc.shape, [N2, outH, outW, cOut2])
+    assertAllClose(y2Nhwc.toTypedArray(), exp2, 1e-4)
+
+    // NCHW + PyTorch IOHW [C_in, C_out / groups, Kh, Kw] grouped parity
+    using x2Nchw = transpose(x2Nhwc, [0, 3, 1, 2])
+    using w2IohwT = tidy(() => {
+      const groupedOhwi = reshape(w2OhwiT, [groups2, cOutPerG2, kH, kW, wCin2])
+      return reshape(transpose(groupedOhwi, [0, 4, 1, 2, 3]), [cIn2, cOutPerG2, kH, kW])
+    })
+    using y2Nchw = convTranspose2d(x2Nchw, w2IohwT, {
+      stride: [sH, sW],
+      padding: [pH, pW],
+      dilation: [dH, dW],
+      outputPadding: [opH, opW],
+      groups: groups2,
+      bias: b2T,
+      layout: 'NCHW',
+      weightLayout: 'IOHW'
+    })
+    assert.deepEqual(y2Nchw.shape, [N2, cOut2, outH, outW])
+    using y2Back = transpose(y2Nchw, [0, 2, 3, 1])
+    assertAllClose(y2Back.toTypedArray(), exp2, 1e-4)
+
+    // 3. upsampleNearest2d exact pixel replication (NHWC + NCHW + scaleFactor=1 distinct handle)
+    using patchNhwc = array([[[[1, 10], [2, 20]], [[3, 30], [4, 40]]]], { dtype: 'float32' }) // [1, 2, 2, 2]
+    using up2x = upsampleNearest2d(patchNhwc, { scaleFactor: [2, 3], layout: 'NHWC' })
+    assert.deepEqual(up2x.shape, [1, 4, 6, 2])
+    using patchNchw = transpose(patchNhwc, [0, 3, 1, 2])
+    using upNchw = upsampleNearest2d(patchNchw, { scaleFactor: [2, 3], layout: 'NCHW' })
+    assert.deepEqual(upNchw.shape, [1, 2, 4, 6])
+    using upNchwBack = transpose(upNchw, [0, 2, 3, 1])
+    assertAllClose(up2x.toTypedArray(), upNchwBack.toTypedArray(), 0)
+    // Top-left 2x3 block must replicate [1, 10]
+    assert.deepEqual(Array.from(up2x.toTypedArray().slice(0, 6)), [1, 10, 1, 10, 1, 10])
+
+    using up1x = upsampleNearest2d(patchNhwc, { scaleFactor: 1 })
+    assertAllClose(up1x.toTypedArray(), patchNhwc.toTypedArray(), 0)
+    up1x.dispose()
+    assert.equal(patchNhwc.available, true, 'disposing scaleFactor=1 output must not dispose input')
+  })
+
+  it('executes a mini residual GroupNorm -> SiLU -> Conv2d -> Upsample2x VAE decoder block with NHWC/NCHW parity and 0 B memory leak', () => {
+    const N = 1
+    const H = 8
+    const W = 8
+    const C = 16
+    const numGroups = 4
+
+    using xNhwc = array(
+      Float32Array.from({ length: N * H * W * C }, (_, i) => Math.sin(i * 0.13) * 0.8),
+      [N, H, W, C]
+    )
+    using gnW = array(Float32Array.from({ length: C }, (_, i) => 0.8 + (i % 5) * 0.1), [C])
+    using gnB = array(Float32Array.from({ length: C }, (_, i) => (i - 8) * 0.02), [C])
+    using convW = array(
+      Float32Array.from({ length: C * 3 * 3 * C }, (_, i) => Math.cos(i * 0.07) * 0.05),
+      [C, 3, 3, C]
+    )
+    using convB = array(Float32Array.from({ length: C }, (_, i) => i * 0.01), [C])
+    using deconvW = array(
+      Float32Array.from({ length: (C / 2) * 4 * 4 * C }, (_, i) => Math.sin(i * 0.11) * 0.04),
+      [C / 2, 4, 4, C]
+    )
+    using xNchw = transpose(xNhwc, [0, 3, 1, 2])
+    using convWOihw = transpose(convW, [0, 3, 1, 2])
+    using deconvWOihw = transpose(deconvW, [0, 3, 1, 2])
+
+    evalSync(xNhwc, gnW, gnB, convW, convB, deconvW, xNchw, convWOihw, deconvWOihw)
+
+    const vaeBlockNhwc = z => tidy(() => {
+      const h1 = silu(groupNorm(z, gnW, gnB, { numGroups, eps: 1e-5, layout: 'NHWC' }))
+      const h2 = conv2d(h1, convW, { padding: 1, bias: convB, layout: 'NHWC' })
+      const res = add(z, h2)
+      const up = upsampleNearest2d(res, { scaleFactor: 2, layout: 'NHWC' })
+      return convTranspose2d(up, deconvW, { stride: 2, padding: 1, layout: 'NHWC' })
+    })
+
+    const vaeBlockNchw = z => tidy(() => {
+      const h1 = silu(groupNorm(z, gnW, gnB, { numGroups, eps: 1e-5, layout: 'NCHW' }))
+      const h2 = conv2d(h1, convWOihw, { padding: 1, bias: convB, layout: 'NCHW', weightLayout: 'OIHW' })
+      const res = add(z, h2)
+      const up = upsampleNearest2d(res, { scaleFactor: 2, layout: 'NCHW' })
+      return convTranspose2d(up, deconvWOihw, { stride: 2, padding: 1, layout: 'NCHW', weightLayout: 'OIHW' })
+    })
+
+    {
+      using outNhwc = vaeBlockNhwc(xNhwc)
+      using outNchw = vaeBlockNchw(xNchw)
+      assert.deepEqual(outNhwc.shape, [1, 32, 32, 8])
+      assert.deepEqual(outNchw.shape, [1, 8, 32, 32])
+      using outNchwAsNhwc = transpose(outNchw, [0, 2, 3, 1])
+      assertAllClose(outNhwc.toTypedArray(), outNchwAsNhwc.toTypedArray(), 1e-4)
+    }
+
+    // Warmup and verify 0 B active Unified Memory leak across 100 VAE decoder steps
+    tidy(() => {
+      const warm = vaeBlockNhwc(xNhwc)
+      evalSync(warm)
+    })
+    clearCache()
+    const baselineActive = memorySnapshot().active
+
+    for (let step = 0; step < 100; step++) {
+      tidy(() => {
+        const out = vaeBlockNhwc(xNhwc)
+        evalSync(out)
+      })
+    }
+
+    clearCache()
+    const afterActive = memorySnapshot().active
+    assert.equal(
+      afterActive - baselineActive,
+      0,
+      `Expected 0 B active Unified Memory leak over 100 VAE decoder steps, got ${afterActive - baselineActive} B`
     )
   })
 })

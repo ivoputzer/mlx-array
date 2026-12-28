@@ -65,6 +65,7 @@ import {
   fastLayerNorm,
   fastRope,
   fastScaledDotProductAttention,
+  groupNorm,
   quantize,
   dequantize,
   quantizedMatmul,
@@ -84,6 +85,9 @@ import {
   stftMagnitude,
   conv1d,
   conv2d,
+  convTranspose1d,
+  convTranspose2d,
+  upsampleNearest2d,
   sort,
   argsort,
   argpartition,
@@ -104,6 +108,10 @@ import {
   type ComplexSpectrumPair,
   type QrResult,
   type SvdResult,
+  type GroupNormOptions,
+  type ConvTranspose1dOptions,
+  type ConvTranspose2dOptions,
+  type UpsampleNearest2dOptions,
   type MemorySnapshot,
   type DeviceInfo
 } from '../../index.js'
@@ -289,6 +297,15 @@ async function verifyTypes (): Promise<void> {
   using stft: MLXArray = stftMagnitude(new Float32Array(16000), { nFft: 400, hopLength: 160, center: true, power: true })
   using c1dOut: MLXArray = conv1d(zeros([1, 100, 16]), zeros([32, 3, 16]), { stride: 1, padding: 1, layout: 'NLC' })
   using c2dOut: MLXArray = conv2d(zeros([1, 32, 32, 3]), zeros([16, 3, 3, 3]), { stride: [2, 2], padding: [1, 1], layout: 'NHWC' })
+  const ct1Opts: ConvTranspose1dOptions = { stride: 2, padding: 1, outputPadding: 1, layout: 'NCL', weightLayout: 'IOK' }
+  const ct2Opts: ConvTranspose2dOptions = { stride: [2, 2], padding: [1, 1], outputPadding: [0, 1], layout: 'NHWC', weightLayout: 'OHWI' }
+  const upOpts: UpsampleNearest2dOptions = { scaleFactor: [2, 2], layout: 'NHWC' }
+  const gnOpts: GroupNormOptions = { numGroups: 8, eps: 1e-5, layout: 'NHWC' }
+  using ct1Out: MLXArray = convTranspose1d(zeros([1, 16, 50]), zeros([16, 32, 4]), ct1Opts)
+  using ct2Out: MLXArray = convTranspose2d(zeros([1, 16, 16, 32]), zeros([16, 3, 3, 32]), ct2Opts)
+  using upOut: MLXArray = upsampleNearest2d(zeros([1, 16, 16, 32]), upOpts)
+  using gnOut1: MLXArray = groupNorm(zeros([1, 16, 16, 32]), ones([32]), zeros([32]), gnOpts)
+  using gnOut2: MLXArray = groupNorm(zeros([1, 16, 16, 32]), { numGroups: 8 })
   void mag
   void wave1
   void wave2
@@ -296,6 +313,11 @@ async function verifyTypes (): Promise<void> {
   void stft
   void c1dOut
   void c2dOut
+  void ct1Out
+  void ct2Out
+  void upOut
+  void gnOut1
+  void gnOut2
 
   // v0.2: Sorting, Structural Ops & Linear Algebra Decompositions
   using sorted: MLXArray = sort(a, { axis: -1 })

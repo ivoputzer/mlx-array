@@ -111,7 +111,8 @@ export {
   fastRmsNorm,
   fastLayerNorm,
   fastRope,
-  fastScaledDotProductAttention
+  fastScaledDotProductAttention,
+  groupNorm
 } from './lib/fast.js'
 export {
   quantize,
@@ -138,7 +139,10 @@ export {
 } from './lib/fft.js'
 export {
   conv1d,
-  conv2d
+  conv2d,
+  convTranspose1d,
+  convTranspose2d,
+  upsampleNearest2d
 } from './lib/conv.js'
 export {
   sort,
