@@ -44,6 +44,11 @@ export interface RawTopPFilterResult {
   sortedIndices: NativeArrayHandle
 }
 
+export interface RawComplexPairResult {
+  real: NativeArrayHandle
+  imag: NativeArrayHandle
+}
+
 export interface MLXDriver {
   version: string
   isMetalAvailable (): boolean
@@ -317,6 +322,54 @@ export interface MLXDriver {
   randomTakeSortedTokens (
     sortedIndices: NativeArrayHandle,
     sampledIdx: NativeArrayHandle
+  ): NativeArrayHandle
+
+  rfft (a: NativeArrayHandle, n: number, axis: number, normCode: number): RawComplexPairResult
+  rfftMagnitude (
+    a: NativeArrayHandle,
+    n: number,
+    axis: number,
+    normCode: number,
+    power: boolean
+  ): NativeArrayHandle
+  irfft (
+    real: NativeArrayHandle,
+    imag: NativeArrayHandle,
+    n: number,
+    axis: number,
+    normCode: number
+  ): NativeArrayHandle
+  asStrided (
+    a: NativeArrayHandle,
+    shape: Int32Array,
+    strides: Int32Array | BigInt64Array,
+    offset: number
+  ): NativeArrayHandle
+  stftPad (
+    a: NativeArrayHandle,
+    axis: number,
+    padLeft: number,
+    padRight: number,
+    mode: 'reflect' | 'constant' | 'symmetric' | 'edge'
+  ): NativeArrayHandle
+  conv1d (
+    input: NativeArrayHandle,
+    weight: NativeArrayHandle,
+    stride: number,
+    padding: number,
+    dilation: number,
+    groups: number
+  ): NativeArrayHandle
+  conv2d (
+    input: NativeArrayHandle,
+    weight: NativeArrayHandle,
+    strideH: number,
+    strideW: number,
+    padH: number,
+    padW: number,
+    dilH: number,
+    dilW: number,
+    groups: number
   ): NativeArrayHandle
 }
 
