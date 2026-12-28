@@ -10,9 +10,20 @@ const driverDts = await readFile(new URL('../../driver.d.ts', import.meta.url), 
 describe('TypeScript .d.ts export parity with runtime modules', () => {
   it('declares every runtime export of index.js in index.d.ts', () => {
     const runtimeExports = Object.keys(mx).sort()
-    assert.ok(runtimeExports.length >= 115, `Expected >= 115 public exports, found ${runtimeExports.length}`)
+    assert.ok(runtimeExports.length >= 131, `Expected >= 131 public exports, found ${runtimeExports.length}`)
     for (const expected of [
       'asyncTidy',
+      'atan2',
+      'log1p',
+      'expm1',
+      'floor',
+      'ceil',
+      'round',
+      'sign',
+      'isnan',
+      'isinf',
+      'isfinite',
+      'logsumexp',
       'fastRmsNorm',
       'fastLayerNorm',
       'fastRope',
@@ -25,12 +36,17 @@ describe('TypeScript .d.ts export parity with runtime modules', () => {
       'sampleLogits',
       'rfft',
       'irfft',
+      'fft2',
+      'ifft2',
       'stftMagnitude',
       'conv1d',
       'conv2d',
       'convTranspose1d',
       'convTranspose2d',
       'upsampleNearest2d',
+      'putAlongAxis',
+      'cumprod',
+      'einsum',
       'linalgQr',
       'linalgSvd',
       'linalgSolve'
@@ -53,7 +69,7 @@ describe('TypeScript .d.ts export parity with runtime modules', () => {
 
   it('declares every native method of driver.js on MLXDriver in driver.d.ts', () => {
     const driverKeys = Object.keys(driver).sort()
-    assert.ok(driverKeys.length >= 132, `Expected >= 132 native driver properties, found ${driverKeys.length}`)
+    assert.ok(driverKeys.length >= 148, `Expected >= 148 native driver properties, found ${driverKeys.length}`)
     for (const key of driverKeys) {
       const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const pattern = new RegExp(`\\b${escaped}\\s*(?:\\(|:)`)

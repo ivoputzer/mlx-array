@@ -13,10 +13,21 @@ const {
   mul,
   div,
   greater,
+  atan2,
+  log1p,
+  expm1,
+  floor,
+  ceil,
+  round,
+  sign,
+  isnan,
+  isinf,
+  isfinite,
   where,
   clip,
   sum,
   mean,
+  logsumexp,
   variance,
   std,
   norm,
@@ -62,7 +73,7 @@ function installMathMock () {
   mock.method(driver, 'fromScalarInt', (_v, code) => make([], code))
   mock.method(driver, 'fromScalarBool', (_v, code) => make([], code))
 
-  for (const op of ['add', 'sub', 'mul', 'div', 'pow', 'minimum', 'maximum', 'equal', 'notEqual', 'less', 'lessEqual', 'greater', 'greaterEqual']) {
+  for (const op of ['add', 'sub', 'mul', 'div', 'pow', 'minimum', 'maximum', 'equal', 'notEqual', 'less', 'lessEqual', 'greater', 'greaterEqual', 'atan2']) {
     mock.method(driver, op, (aH, bH) => {
       const aE = live(aH)
       const bE = live(bH)
@@ -71,6 +82,28 @@ function installMathMock () {
       return make(outShape, aE.dtypeCode)
     })
   }
+
+  for (const op of ['log1p', 'expm1', 'floor', 'ceil', 'sign']) {
+    mock.method(driver, op, aH => {
+      const aE = live(aH)
+      calls.push({ op })
+      return make(aE.shape, aE.dtypeCode)
+    })
+  }
+
+  for (const op of ['isnan', 'isinf', 'isfinite']) {
+    mock.method(driver, op, aH => {
+      const aE = live(aH)
+      calls.push({ op })
+      return make(aE.shape, DTYPE_TO_CODE.bool)
+    })
+  }
+
+  mock.method(driver, 'round', (aH, decimals) => {
+    const aE = live(aH)
+    calls.push({ op: 'round', decimals })
+    return make(aE.shape, aE.dtypeCode)
+  })
 
   mock.method(driver, 'where', (cH, xH, yH) => {
     live(cH)
@@ -88,7 +121,7 @@ function installMathMock () {
     return make(aE.shape, aE.dtypeCode)
   })
 
-  for (const op of ['sum', 'mean', 'min', 'max']) {
+  for (const op of ['sum', 'mean', 'min', 'max', 'logsumexp']) {
     mock.method(driver, op, (aH, axes, keepDims) => {
       live(aH)
       calls.push({ op, axes: axes ? Array.from(axes) : null, keepDims })
@@ -234,6 +267,68 @@ describe('elementwise scalar coercion, clip routing & reduction option unit test
     assert.throws(
       () => sum(t, { axis: 5 }),
       err => err instanceof MLXError && err.code === ERR_CODES.OUT_OF_BOUNDS
+    )
+  })
+
+  it('validates extended v0.3 math ops, IEEE predicates, round overloads, atan2 scalar coercion, and logsumexp', () => {
+    const { handles, calls } = installMathMock()
+    using x = zeros([2, 3], { dtype: 'float16' })
+
+    // atan2 scalar coercion on either operand with zero scalar leak
+    using a1 = atan2(x, 1)
+    using a2 = atan2(0, x)
+    assert.equal(calls[0].op, 'atan2')
+    assert.equal(calls[0].bDtype, DTYPE_TO_CODE.float16)
+    assert.equal(calls[1].aDtype, DTYPE_TO_CODE.float16)
+    const leakedScalars = [...handles.values()].filter(e => e.alive && e.shape.length === 0)
+    assert.equal(leakedScalars.length, 0)
+
+    // Unary math & predicate functions + MLXArray.prototype chainable methods
+    using uStandalone = sign(ceil(floor(expm1(log1p(x)))))
+    using u1 = x.log1p().expm1().floor().ceil().sign()
+    using p1 = isnan(x)
+    using p2 = isinf(x)
+    using p3 = isfinite(x)
+    using p4 = x.isnan()
+    using p5 = x.isinf()
+    using p6 = x.isfinite()
+    assert.equal(p1.dtype, 'bool')
+    assert.equal(p2.dtype, 'bool')
+    assert.equal(p3.dtype, 'bool')
+    assert.ok(a1 && a2 && uStandalone && u1 && p4 && p5 && p6)
+
+    // round(a, decimalsOrOptions) overloads
+    using r0 = round(x)
+    assert.deepEqual(calls[calls.length - 1], { op: 'round', decimals: 0 })
+    using r2 = round(x, 2)
+    assert.deepEqual(calls[calls.length - 1], { op: 'round', decimals: 2 })
+    using rNeg = round(x, -1)
+    assert.deepEqual(calls[calls.length - 1], { op: 'round', decimals: -1 })
+    using rObj = x.round({ decimals: 4 })
+    assert.deepEqual(calls[calls.length - 1], { op: 'round', decimals: 4 })
+    using rEmptyObj = round(x, {})
+    assert.deepEqual(calls[calls.length - 1], { op: 'round', decimals: 0 })
+    assert.ok(r0 && r2 && rNeg && rObj && rEmptyObj)
+
+    assert.throws(() => round(x, 1.5), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => round(x, { decimals: 2.5 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => round(x, { decimals: '2' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => round(x, null), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => round(x, [2]), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+
+    // logsumexp options + empty tensor guard
+    using lseAll = logsumexp(x)
+    assert.deepEqual(calls[calls.length - 1], { op: 'logsumexp', axes: null, keepDims: false })
+    using lseAx = x.logsumexp({ axis: -1, keepDims: true })
+    assert.deepEqual(calls[calls.length - 1], { op: 'logsumexp', axes: [1], keepDims: true })
+    using lseMulti = logsumexp(x, [0, 1])
+    assert.deepEqual(calls[calls.length - 1], { op: 'logsumexp', axes: [0, 1], keepDims: false })
+    assert.ok(lseAll && lseAx && lseMulti)
+
+    using empty = zeros([0, 3])
+    assert.throws(
+      () => logsumexp(empty),
+      err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG
     )
   })
 })

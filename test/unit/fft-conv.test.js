@@ -6,6 +6,8 @@ import {
   rfft,
   rfftMagnitude,
   irfft,
+  fft2,
+  ifft2,
   hannWindow,
   stftMagnitude
 } from '../../lib/fft.js'
@@ -142,6 +144,22 @@ function installFftConvMock () {
     calls.push({ op: 'irfft', n, axis, normCode, outShape: [...rS] })
     return make(rS, DTYPE_TO_CODE.float32)
   })
+
+  for (const op of ['fft2', 'ifft2']) {
+    mock.method(driver, op, (rH, iH, nArr, axesArr, normCode) => {
+      const rS = [...live(rH).shape]
+      if (iH !== null) live(iH)
+      const n = Array.from(nArr)
+      const axes = Array.from(axesArr)
+      rS[axes[0]] = n[0]
+      rS[axes[1]] = n[1]
+      calls.push({ op, hasImag: iH !== null, n, axes, normCode, outShape: [...rS] })
+      return {
+        real: make(rS, DTYPE_TO_CODE.float32),
+        imag: make(rS, DTYPE_TO_CODE.float32)
+      }
+    })
+  }
 
   mock.method(driver, 'asStrided', (aH, shapeInt32, stridesArr, offset) => {
     const e = live(aH)
@@ -685,5 +703,85 @@ describe('Phase 1 Lane C: FFT, STFT & Convolution unit tests (mocked driver)', (
     assert.throws(() => upsampleNearest2d(x2Nhwc, { layout: 'NLC' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
     assert.throws(() => upsampleNearest2d(x2Nhwc, { scaleFactor: 0 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
     assert.throws(() => upsampleNearest2d(x2Nhwc, [2, 2]), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+  })
+
+  it('supports fft2, ifft2, s/n size aliases, disposable { real, imag } pairs, and tidy() escape tracking', () => {
+    const { calls, countAlive } = installFftConvMock()
+    using img = zeros([2, 8, 12])
+    const base = countAlive()
+
+    // 1. using disposal on rfft, fft2, and ifft2 pairs + non-enumerable dispose methods
+    {
+      using sig1d = zeros([16])
+      using spec1d = rfft(sig1d)
+      assert.deepEqual(Object.keys(spec1d), ['real', 'imag'])
+      assert.equal(typeof spec1d.dispose, 'function')
+      assert.equal(typeof spec1d[Symbol.dispose], 'function')
+
+      using freq = fft2(img)
+      assert.deepEqual(Object.keys(freq), ['real', 'imag'])
+      assert.deepEqual(freq.real.shape, [2, 8, 12])
+      assert.deepEqual(freq.imag.shape, [2, 8, 12])
+      assert.deepEqual(calls[calls.length - 1], {
+        op: 'fft2',
+        hasImag: false,
+        n: [8, 12],
+        axes: [1, 2],
+        normCode: 0,
+        outShape: [2, 8, 12]
+      })
+
+      using recon = ifft2(freq, { norm: 'ortho' })
+      assert.deepEqual(recon.real.shape, [2, 8, 12])
+      assert.equal(calls[calls.length - 1].hasImag, true)
+      assert.equal(calls[calls.length - 1].normCode, 1)
+    }
+    assert.equal(countAlive(), base, 'using block exit must dispose both real and imag handles')
+
+    // 2. Idempotent manual .dispose(), s vs n option aliases, and explicit (real, imag, options) forms
+    const sizedS = fft2(img, { s: [16, 16], axes: [-2, -1], norm: 'forward' })
+    assert.deepEqual(sizedS.real.shape, [2, 16, 16])
+    assert.equal(sizedS.dispose(), true)
+    assert.equal(sizedS.dispose(), false)
+    assert.equal(countAlive(), base)
+
+    using sizedN = fft2(img, null, { n: [4, 6], axes: [1, 2] })
+    assert.deepEqual(sizedN.real.shape, [2, 4, 6])
+
+    using explicitPair = ifft2(sizedN.real, sizedN.imag, { s: [8, 12] })
+    assert.deepEqual(explicitPair.real.shape, [2, 8, 12])
+
+    using realOnlyPairObj = fft2({ real: img }, { n: [8, 12] })
+    assert.equal(calls[calls.length - 1].hasImag, false)
+    assert.deepEqual(realOnlyPairObj.real.shape, [2, 8, 12])
+
+    // 3. tidy() keeps escaped { real, imag } pairs alive and disposes intermediate pairs
+    const beforeTidy = countAlive()
+    const escapedPair = tidy(() => {
+      const tmpFreq = fft2(img)
+      return ifft2(tmpFreq)
+    })
+    assert.equal(escapedPair.real.available, true)
+    assert.equal(escapedPair.imag.available, true)
+    assert.equal(countAlive(), beforeTidy + 2, 'tidy() must keep escaped { real, imag } and free intermediate pair')
+    escapedPair.dispose()
+    assert.equal(countAlive(), beforeTidy)
+
+    // 4. Error paths on fft2 / ifft2
+    using vec1d = zeros([16])
+    using badImag = zeros([2, 8, 10])
+    using empty2d = zeros([0, 8])
+
+    assert.throws(() => fft2(vec1d), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => ifft2(img, badImag), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => fft2(empty2d), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => fft2(img, { axes: [1] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fft2(img, { axes: [1, -2] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fft2(img, { axes: [0, 5] }), err => err instanceof MLXError && err.code === ERR_CODES.OUT_OF_BOUNDS)
+    assert.throws(() => fft2(img, { s: [8] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fft2(img, { n: [0, 8] }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fft2(img, { norm: 'bad' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fft2(img, 'bad-opts'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => fft2(null), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
   })
 })

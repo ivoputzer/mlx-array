@@ -4,6 +4,8 @@ import {
   rfft,
   rfftMagnitude,
   irfft,
+  fft2,
+  ifft2,
   hannWindow,
   stftMagnitude
 } from '../../lib/fft.js'
@@ -28,6 +30,7 @@ import {
   asyncTidy,
   array,
   add,
+  mul,
   argmax,
   reshape,
   transpose
@@ -677,5 +680,82 @@ describe('Phase 1 Lane C: native Metal GPU FFT, STFT & Convolution verification'
       0,
       `Expected 0 B active Unified Memory leak over 100 VAE decoder steps, got ${afterActive - baselineActive} B`
     )
+  })
+
+  it('reconstructs 2D images via ifft2(fft2(img)) within 1e-4, filters 2D spatial frequencies, and disposes { real, imag } cleanly', () => {
+    const H = 16
+    const W = 16
+    const cleanLowFreq = new Float32Array(H * W)
+    const noisyImg = new Float32Array(H * W)
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        // Smooth DC + (1, 1) fundamental mode + high-frequency Nyquist checkerboard (+1/-1)
+        const low = 1.5 + 0.75 * Math.cos((2 * Math.PI * y) / H) * Math.cos((2 * Math.PI * x) / W)
+        const nyquist = 0.6 * ((x + y) % 2 === 0 ? 1 : -1)
+        cleanLowFreq[y * W + x] = low
+        noisyImg[y * W + x] = low + nyquist
+      }
+    }
+
+    using imgT = array(noisyImg, [H, W])
+
+    // 1. Exact round-trip ifft2(fft2(img)) within 1e-4 (backward & ortho norms, using disposal)
+    {
+      using freq = fft2(imgT)
+      assert.deepEqual(freq.real.shape, [H, W])
+      assert.deepEqual(freq.imag.shape, [H, W])
+      using recon = ifft2(freq)
+      assertAllClose(recon.real.toTypedArray(), noisyImg, 1e-4)
+      assertAllClose(recon.imag.toTypedArray(), new Float32Array(H * W), 1e-4)
+    }
+
+    {
+      using freqOrtho = fft2(imgT, { s: [H, W], norm: 'ortho' })
+      using reconOrtho = ifft2(freqOrtho.real, freqOrtho.imag, { n: [H, W], norm: 'ortho' })
+      assertAllClose(reconOrtho.real.toTypedArray(), noisyImg, 1e-4)
+    }
+
+    // 2. 2D frequency-domain low-pass mask eliminates Nyquist checkerboard energy (k_y = H/2, k_x = W/2)
+    const maskBuf = new Float32Array(H * W)
+    for (let ky = 0; ky < H; ky++) {
+      const fy = Math.min(ky, H - ky)
+      for (let kx = 0; kx < W; kx++) {
+        const fx = Math.min(kx, W - kx)
+        maskBuf[ky * W + kx] = (fy <= 2 && fx <= 2) ? 1.0 : 0.0
+      }
+    }
+    using lowPassMask = array(maskBuf, [H, W])
+
+    using filteredReal = tidy(() => {
+      const freq = fft2(imgT)
+      const maskedPair = {
+        real: mul(freq.real, lowPassMask),
+        imag: mul(freq.imag, lowPassMask)
+      }
+      return ifft2(maskedPair).real
+    })
+    assertAllClose(filteredReal.toTypedArray(), cleanLowFreq, 1e-4)
+
+    // 3. tidy(() => fft2(imgT)) keeps both real and imag alive, and 100 tidy() loops leak 0 B
+    const escaped = tidy(() => fft2(imgT))
+    assert.equal(escaped.real.available, true)
+    assert.equal(escaped.imag.available, true)
+    evalSync(escaped.real, escaped.imag)
+    escaped.dispose()
+    assert.equal(escaped.real.available, false)
+    assert.equal(escaped.imag.available, false)
+
+    clearCache()
+    const baseActive = memorySnapshot().active
+    for (let step = 0; step < 100; step++) {
+      tidy(() => {
+        const f = fft2(imgT)
+        const r = ifft2({ real: mul(f.real, lowPassMask), imag: mul(f.imag, lowPassMask) })
+        evalSync(r.real)
+      })
+    }
+    clearCache()
+    assert.equal(memorySnapshot().active - baseActive, 0)
   })
 })

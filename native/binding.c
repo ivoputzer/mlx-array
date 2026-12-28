@@ -1198,6 +1198,7 @@ DEFINE_BINARY_OP(Export_Less, mlx_less)
 DEFINE_BINARY_OP(Export_LessEqual, mlx_less_equal)
 DEFINE_BINARY_OP(Export_Greater, mlx_greater)
 DEFINE_BINARY_OP(Export_GreaterEqual, mlx_greater_equal)
+DEFINE_BINARY_OP(Export_Atan2, mlx_arctan2)
 
 DEFINE_UNARY_OP(Export_Neg, mlx_negative)
 DEFINE_UNARY_OP(Export_Abs, mlx_abs)
@@ -1206,8 +1207,40 @@ DEFINE_UNARY_OP(Export_Rsqrt, mlx_rsqrt)
 DEFINE_UNARY_OP(Export_Square, mlx_square)
 DEFINE_UNARY_OP(Export_Exp, mlx_exp)
 DEFINE_UNARY_OP(Export_Log, mlx_log)
+DEFINE_UNARY_OP(Export_Log1p, mlx_log1p)
+DEFINE_UNARY_OP(Export_Expm1, mlx_expm1)
 DEFINE_UNARY_OP(Export_Sin, mlx_sin)
 DEFINE_UNARY_OP(Export_Cos, mlx_cos)
+DEFINE_UNARY_OP(Export_Floor, mlx_floor)
+DEFINE_UNARY_OP(Export_Ceil, mlx_ceil)
+DEFINE_UNARY_OP(Export_Sign, mlx_sign)
+DEFINE_UNARY_OP(Export_Isnan, mlx_isnan)
+DEFINE_UNARY_OP(Export_Isinf, mlx_isinf)
+DEFINE_UNARY_OP(Export_Isfinite, mlx_isfinite)
+
+static napi_value Export_Round(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  int32_t decimals = 0;
+  if (napi_get_value_int32(env, args[1], &decimals) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "round decimals must be a 32-bit integer");
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_round(&out, a, (int)decimals, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
 
 static napi_value Export_Where(napi_env env, napi_callback_info info) {
   napi_value args[3];
@@ -1301,6 +1334,7 @@ DEFINE_REDUCE_OP(Export_Sum, mlx_sum, mlx_sum_axes)
 DEFINE_REDUCE_OP(Export_Mean, mlx_mean, mlx_mean_axes)
 DEFINE_REDUCE_OP(Export_Min, mlx_min, mlx_min_axes)
 DEFINE_REDUCE_OP(Export_Max, mlx_max, mlx_max_axes)
+DEFINE_REDUCE_OP(Export_Logsumexp, mlx_logsumexp, mlx_logsumexp_axes)
 
 #define DEFINE_MOMENT_REDUCE_OP(ExportName, MlxAllFn, MlxAxesFn)                 \
   static napi_value ExportName(napi_env env, napi_callback_info info) {          \
@@ -2474,6 +2508,7 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("lessEqual", Export_LessEqual),
     MLX_METHOD("greater", Export_Greater),
     MLX_METHOD("greaterEqual", Export_GreaterEqual),
+    MLX_METHOD("atan2", Export_Atan2),
 
     MLX_METHOD("neg", Export_Neg),
     MLX_METHOD("abs", Export_Abs),
@@ -2482,8 +2517,17 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("square", Export_Square),
     MLX_METHOD("exp", Export_Exp),
     MLX_METHOD("log", Export_Log),
+    MLX_METHOD("log1p", Export_Log1p),
+    MLX_METHOD("expm1", Export_Expm1),
     MLX_METHOD("sin", Export_Sin),
     MLX_METHOD("cos", Export_Cos),
+    MLX_METHOD("floor", Export_Floor),
+    MLX_METHOD("ceil", Export_Ceil),
+    MLX_METHOD("round", Export_Round),
+    MLX_METHOD("sign", Export_Sign),
+    MLX_METHOD("isnan", Export_Isnan),
+    MLX_METHOD("isinf", Export_Isinf),
+    MLX_METHOD("isfinite", Export_Isfinite),
 
     MLX_METHOD("where", Export_Where),
     MLX_METHOD("clip", Export_Clip),
@@ -2492,6 +2536,7 @@ static napi_value init(napi_env env, napi_value exports) {
     MLX_METHOD("mean", Export_Mean),
     MLX_METHOD("min", Export_Min),
     MLX_METHOD("max", Export_Max),
+    MLX_METHOD("logsumexp", Export_Logsumexp),
     MLX_METHOD("variance", Export_Var),
     MLX_METHOD("std", Export_Std),
     MLX_METHOD("norm", Export_Norm),

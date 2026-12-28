@@ -144,6 +144,7 @@ export interface MLXDriver {
   lessEqual (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
   greater (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
   greaterEqual (a: NativeArrayHandle, b: NativeArrayHandle): NativeArrayHandle
+  atan2 (y: NativeArrayHandle, x: NativeArrayHandle): NativeArrayHandle
 
   neg (a: NativeArrayHandle): NativeArrayHandle
   abs (a: NativeArrayHandle): NativeArrayHandle
@@ -152,8 +153,17 @@ export interface MLXDriver {
   square (a: NativeArrayHandle): NativeArrayHandle
   exp (a: NativeArrayHandle): NativeArrayHandle
   log (a: NativeArrayHandle): NativeArrayHandle
+  log1p (a: NativeArrayHandle): NativeArrayHandle
+  expm1 (a: NativeArrayHandle): NativeArrayHandle
   sin (a: NativeArrayHandle): NativeArrayHandle
   cos (a: NativeArrayHandle): NativeArrayHandle
+  floor (a: NativeArrayHandle): NativeArrayHandle
+  ceil (a: NativeArrayHandle): NativeArrayHandle
+  round (a: NativeArrayHandle, decimals: number): NativeArrayHandle
+  sign (a: NativeArrayHandle): NativeArrayHandle
+  isnan (a: NativeArrayHandle): NativeArrayHandle
+  isinf (a: NativeArrayHandle): NativeArrayHandle
+  isfinite (a: NativeArrayHandle): NativeArrayHandle
 
   where (cond: NativeArrayHandle, x: NativeArrayHandle, y: NativeArrayHandle): NativeArrayHandle
   clip (
@@ -166,6 +176,7 @@ export interface MLXDriver {
   mean (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
   min (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
   max (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
+  logsumexp (a: NativeArrayHandle, axes: Int32Array | null, keepDims: boolean): NativeArrayHandle
   variance (
     a: NativeArrayHandle,
     axes: Int32Array | null,
@@ -350,6 +361,20 @@ export interface MLXDriver {
     axis: number,
     normCode: number
   ): NativeArrayHandle
+  fft2 (
+    real: NativeArrayHandle,
+    imag: NativeArrayHandle | null,
+    n: Int32Array,
+    axes: Int32Array,
+    normCode: number
+  ): RawComplexPairResult
+  ifft2 (
+    real: NativeArrayHandle,
+    imag: NativeArrayHandle | null,
+    n: Int32Array,
+    axes: Int32Array,
+    normCode: number
+  ): RawComplexPairResult
   asStrided (
     a: NativeArrayHandle,
     shape: Int32Array,
@@ -413,6 +438,12 @@ export interface MLXDriver {
     indices: NativeArrayHandle,
     axis: number | null
   ): NativeArrayHandle
+  putAlongAxis (
+    a: NativeArrayHandle,
+    indices: NativeArrayHandle,
+    values: NativeArrayHandle,
+    axis: number | null
+  ): NativeArrayHandle
   cumsum (
     a: NativeArrayHandle,
     axis: number | null,
@@ -420,6 +451,14 @@ export interface MLXDriver {
     inclusive: boolean,
     dtypeCode?: number | null
   ): NativeArrayHandle
+  cumprod (
+    a: NativeArrayHandle,
+    axis: number | null,
+    reverse: boolean,
+    inclusive: boolean,
+    dtypeCode?: number | null
+  ): NativeArrayHandle
+  einsum (subscripts: string, operands: NativeArrayHandle[]): NativeArrayHandle
   repeat (a: NativeArrayHandle, repeats: number, axis: number | null): NativeArrayHandle
   tile (a: NativeArrayHandle, reps: Int32Array): NativeArrayHandle
   pad (

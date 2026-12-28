@@ -99,6 +99,11 @@ export interface ArgReductionOptions {
   keepDims?: boolean
 }
 
+export interface RoundOptions {
+  /** Number of decimal places to round to (`0` default; supports negative values for tens/hundreds). */
+  decimals?: number
+}
+
 export interface SoftmaxOptions {
   /**
    * Axis or axes over which probabilities sum to `1.0` (defaults to `-1`, the last axis).
@@ -273,13 +278,23 @@ export declare class MLXArray extends MLXResource {
   square (): MLXArray
   exp (): MLXArray
   log (): MLXArray
+  log1p (): MLXArray
+  expm1 (): MLXArray
   sin (): MLXArray
   cos (): MLXArray
+  floor (): MLXArray
+  ceil (): MLXArray
+  round (decimalsOrOptions?: number | RoundOptions): MLXArray
+  sign (): MLXArray
+  isnan (): MLXArray
+  isinf (): MLXArray
+  isfinite (): MLXArray
   clip (min?: TensorOrScalar | null, max?: TensorOrScalar | null): MLXArray
   sum (options?: ReductionOptions | number | readonly number[]): MLXArray
   mean (options?: ReductionOptions | number | readonly number[]): MLXArray
   min (options?: ReductionOptions | number | readonly number[]): MLXArray
   max (options?: ReductionOptions | number | readonly number[]): MLXArray
+  logsumexp (options?: ReductionOptions | number | readonly number[]): MLXArray
   variance (options?: MomentReductionOptions | number | readonly number[]): MLXArray
   std (options?: MomentReductionOptions | number | readonly number[]): MLXArray
   norm (options?: NormOptions | number | readonly number[]): MLXArray
@@ -385,6 +400,8 @@ export declare function less (a: TensorOrScalar, b: TensorOrScalar): MLXArray
 export declare function lessEqual (a: TensorOrScalar, b: TensorOrScalar): MLXArray
 export declare function greater (a: TensorOrScalar, b: TensorOrScalar): MLXArray
 export declare function greaterEqual (a: TensorOrScalar, b: TensorOrScalar): MLXArray
+/** Elementwise four-quadrant inverse tangent `atan2(y, x)` in radians `[-pi, pi]`, supporting scalar coercion on either operand. */
+export declare function atan2 (y: TensorOrScalar, x: TensorOrScalar): MLXArray
 
 export declare function neg (a: MLXArray): MLXArray
 export declare function abs (a: MLXArray): MLXArray
@@ -393,8 +410,26 @@ export declare function rsqrt (a: MLXArray): MLXArray
 export declare function square (a: MLXArray): MLXArray
 export declare function exp (a: MLXArray): MLXArray
 export declare function log (a: MLXArray): MLXArray
+/** Numerically accurate elementwise `log(1 + a)` for small magnitudes `|a| << 1`. */
+export declare function log1p (a: MLXArray): MLXArray
+/** Numerically accurate elementwise `exp(a) - 1` for small magnitudes `|a| << 1`. */
+export declare function expm1 (a: MLXArray): MLXArray
 export declare function sin (a: MLXArray): MLXArray
 export declare function cos (a: MLXArray): MLXArray
+/** Elementwise largest integer `<= a` (preserving dtype). */
+export declare function floor (a: MLXArray): MLXArray
+/** Elementwise smallest integer `>= a` (preserving dtype). */
+export declare function ceil (a: MLXArray): MLXArray
+/** Elementwise round-to-nearest-even to `decimals` places (`0` default; accepts `number` or `{ decimals }`). */
+export declare function round (a: MLXArray, decimalsOrOptions?: number | RoundOptions): MLXArray
+/** Elementwise numerical sign (`-1`, `0`, or `+1`). */
+export declare function sign (a: MLXArray): MLXArray
+/** Elementwise IEEE-754 `NaN` predicate returning a `bool` `MLXArray`. */
+export declare function isnan (a: MLXArray): MLXArray
+/** Elementwise IEEE-754 `±Infinity` predicate returning a `bool` `MLXArray`. */
+export declare function isinf (a: MLXArray): MLXArray
+/** Elementwise IEEE-754 finite-number predicate (`!isnan && !isinf`) returning a `bool` `MLXArray`. */
+export declare function isfinite (a: MLXArray): MLXArray
 
 /** Elementwise ternary selection: picks `x` where `condition` is truthy, `y` otherwise. */
 export declare function where (
@@ -413,6 +448,8 @@ export declare function sum (a: MLXArray, options?: ReductionOptions | number | 
 export declare function mean (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
 export declare function min (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
 export declare function max (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
+/** Numerically stable `log(sum(exp(a)))` reduction along `axis` (single integer, array of axes, or `null`/omitted for full tensor). */
+export declare function logsumexp (a: MLXArray, options?: ReductionOptions | number | readonly number[]): MLXArray
 export declare function variance (a: MLXArray, options?: MomentReductionOptions | number | readonly number[]): MLXArray
 export { variance as var }
 export declare function std (a: MLXArray, options?: MomentReductionOptions | number | readonly number[]): MLXArray
@@ -891,6 +928,20 @@ export interface ComplexSpectrumPair {
   real: MLXArray
   /** Imaginary part (`float32` `MLXArray`). */
   imag: MLXArray
+  /** Deterministically disposes both `real` and `imag` handles; returns `true` if either handle was freed. */
+  dispose (): boolean
+  [Symbol.dispose] (): void
+}
+
+export interface Fft2Options {
+  /** 2D transform output sizes `[n0, n1]` along `axes` (NumPy alias for `n`; truncates or zero-pads). */
+  s?: readonly [number, number] | readonly number[] | Int32Array | null
+  /** 2D transform output sizes `[n0, n1]` along `axes` (alias for `s`). */
+  n?: readonly [number, number] | readonly number[] | Int32Array | null
+  /** Pair of distinct axes over which to compute the 2D FFT (defaults to `[-2, -1]`). */
+  axes?: readonly [number, number] | readonly number[] | Int32Array
+  /** Normalization mode (`'backward'` default, `'ortho'`, or `'forward'`). */
+  norm?: FftNormMode
 }
 
 export interface HannWindowOptions extends DTypeOptions {
@@ -954,10 +1005,28 @@ export declare function rfft (a: MLXArray, options?: RfftOptions): ComplexSpectr
 export declare function rfftMagnitude (a: MLXArray, options?: RfftMagnitudeOptions): MLXArray
 /** Inverse 1D real FFT from `{ real, imag }` or `(real, imag)` back to real `float32` time-domain samples. */
 export declare function irfft (
-  realOrPair: ComplexSpectrumPair | MLXArray,
+  realOrPair: ComplexSpectrumPair | { real: MLXArray; imag: MLXArray } | MLXArray,
   imagOrOptions?: MLXArray | RfftOptions,
   options?: RfftOptions
 ): MLXArray
+/**
+ * 2D discrete Fourier transform over `axes` (default `[-2, -1]`) for real tensors or `{ real, imag }` complex pairs,
+ * returning a disposable `{ real, imag }` `float32` pair (`using freq = fft2(img)`).
+ */
+export declare function fft2 (
+  realOrPair: ComplexSpectrumPair | { real: MLXArray; imag?: MLXArray | null } | MLXArray,
+  imagOrOptions?: MLXArray | Fft2Options | null,
+  options?: Fft2Options
+): ComplexSpectrumPair
+/**
+ * 2D inverse discrete Fourier transform over `axes` (default `[-2, -1]`) for `{ real, imag }` complex pairs or real tensors,
+ * returning a disposable `{ real, imag }` `float32` pair (`using spatial = ifft2(freq)`).
+ */
+export declare function ifft2 (
+  realOrPair: ComplexSpectrumPair | { real: MLXArray; imag?: MLXArray | null } | MLXArray,
+  imagOrOptions?: MLXArray | Fft2Options | null,
+  options?: Fft2Options
+): ComplexSpectrumPair
 /** Generates a 1D Hann window tensor `0.5 - 0.5 * cos(2 * pi * n / denom)` on Metal GPU. */
 export declare function hannWindow (length: number, options?: HannWindowOptions): MLXArray
 /**
@@ -1104,8 +1173,26 @@ export declare function takeAlongAxis (
   indices: MLXArray | ArrayBufferView | readonly unknown[],
   options?: AxisOption | number | null
 ): MLXArray
+/** Returns a new tensor with `values` scattered at integer `indices` along `axis` (`-1` default, or `null` for flattened 1D indexing). */
+export declare function putAlongAxis (
+  a: MLXArray,
+  indices: MLXArray | ArrayBufferView | readonly unknown[],
+  values: MLXArray | ArrayBufferView | readonly unknown[] | ScalarLike,
+  options?: AxisOption | number | null
+): MLXArray
 /** Cumulative prefix sum along `axis` (`null` default = flattened, or integer axis; supports `reverse` and `inclusive`). */
 export declare function cumsum (a: MLXArray, options?: CumsumOptions | number | null): MLXArray
+export type CumprodOptions = CumsumOptions
+/** Cumulative prefix product along `axis` (`null` default = flattened, or integer axis; supports `reverse` and `inclusive`). */
+export declare function cumprod (a: MLXArray, options?: CumprodOptions | number | null): MLXArray
+/**
+ * Einstein summation convention contraction (`einsum('bhqd,bhkd->bhqk', q, k)` or `einsum(subscripts, [op1, op2, ...])`)
+ * with automatic optimal contraction path selection on Metal GPU.
+ */
+export declare function einsum (
+  subscripts: string,
+  ...operands: [readonly MLXArray[]] | MLXArray[]
+): MLXArray
 /** Repeats each element `repeats` times along `axis` (`null` default = flattened, or integer axis). */
 export declare function repeat (
   a: MLXArray,

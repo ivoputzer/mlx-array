@@ -31,10 +31,21 @@ import {
   split,
   add,
   mul,
+  atan2,
+  log1p,
+  expm1,
+  floor,
+  ceil,
+  round,
+  sign,
+  isnan,
+  isinf,
+  isfinite,
   where,
   clip,
   sum,
   mean,
+  logsumexp,
   norm,
   argmax,
   matmul,
@@ -81,6 +92,8 @@ import {
   rfft,
   rfftMagnitude,
   irfft,
+  fft2,
+  ifft2,
   hannWindow,
   stftMagnitude,
   conv1d,
@@ -92,7 +105,10 @@ import {
   argsort,
   argpartition,
   takeAlongAxis,
+  putAlongAxis,
   cumsum,
+  cumprod,
+  einsum,
   repeat,
   tile,
   pad,
@@ -103,6 +119,9 @@ import {
   linalgSolve,
   linalgCross,
   type DTypeName,
+  type RoundOptions,
+  type Fft2Options,
+  type CumprodOptions,
   type TopKResult,
   type QuantizedResult,
   type ComplexSpectrumPair,
@@ -352,6 +371,39 @@ async function verifyTypes (): Promise<void> {
   void cholA
   void solvedX
   void crossed
+
+  // v0.3-m2: einsum, 2D FFT, putAlongAxis, cumprod, logsumexp & extended math/predicates
+  const rOpts: RoundOptions = { decimals: 2 }
+  const f2Opts: Fft2Options = { s: [8, 8], n: [8, 8], axes: [-2, -1], norm: 'ortho' }
+  const cpOpts: CumprodOptions = { axis: -1, reverse: true, inclusive: false, dtype: 'float32' }
+  using ang: MLXArray = atan2(a, 1.0)
+  using mChain: MLXArray = round(ceil(floor(expm1(log1p(sign(a))))), rOpts)
+  using mProto: MLXArray = a.log1p().expm1().floor().ceil().round(2).sign()
+  using pNan: MLXArray = isnan(a).isnan()
+  using pInf: MLXArray = isinf(a).isinf()
+  using pFin: MLXArray = isfinite(a).isfinite()
+  using lse1: MLXArray = logsumexp(a, { axis: -1, keepDims: true })
+  using lse2: MLXArray = a.logsumexp([0, 1])
+  using freq2d: ComplexSpectrumPair = fft2(zeros([8, 8]), f2Opts)
+  using spat2d: ComplexSpectrumPair = ifft2(freq2d, { n: [8, 8], norm: 'ortho' })
+  const freedPair: boolean = spat2d.dispose()
+  using putOut: MLXArray = putAlongAxis(a, sIdx, 0, { axis: -1 })
+  using cprod: MLXArray = cumprod(a, cpOpts)
+  using ein1: MLXArray = einsum('ij,jk->ik', eye(3), eye(3))
+  using ein2: MLXArray = einsum('ij,jk->ik', [eye(3), eye(3)])
+  void ang
+  void mChain
+  void mProto
+  void pNan
+  void pInf
+  void pFin
+  void lse1
+  void lse2
+  void freedPair
+  void putOut
+  void cprod
+  void ein1
+  void ein2
 
   // @ts-expect-error float64 is intentionally rejected at compile-time
   zeros([2, 2], { dtype: 'float64' })

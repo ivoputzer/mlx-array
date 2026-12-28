@@ -6,13 +6,19 @@ import {
   clearCache,
   tidy,
   asyncTidy,
+  evalSync,
   evalAsync,
   array,
+  arange,
   eye,
   zeros,
+  reshape,
   transpose,
   slice,
   matmul,
+  softmax,
+  cos,
+  sin,
   dot,
   add,
   mul
@@ -22,7 +28,10 @@ import {
   argsort,
   argpartition,
   takeAlongAxis,
+  putAlongAxis,
   cumsum,
+  cumprod,
+  einsum,
   repeat,
   tile,
   pad,
@@ -449,6 +458,177 @@ describe('native Apple Silicon Metal + Accelerate Unified Memory linalg & sortin
     })
     using finalSorted = out
     assertAllClose(Array.from(finalSorted.toTypedArray()), [1.0, 1.0, 3.0, 4.0], 1e-5)
+  })
+
+  it('executes einsum (MHA, 2D patchify & Flux/VLM 2D Axial RoPE grids), putAlongAxis (with negative indices), and cumprod on Metal GPU', () => {
+    // 1. Multi-Head Attention contractions via einsum vs reference matmul
+    const B = 2
+    const Hh = 4
+    const Sq = 6
+    const Sk = 8
+    const D = 16
+    const scale = 1 / Math.sqrt(D)
+
+    using q = array(
+      Float32Array.from({ length: B * Hh * Sq * D }, (_, i) => Math.sin(i * 0.17) * 0.5),
+      [B, Hh, Sq, D]
+    )
+    using k = array(
+      Float32Array.from({ length: B * Hh * Sk * D }, (_, i) => Math.cos(i * 0.11) * 0.5),
+      [B, Hh, Sk, D]
+    )
+    using v = array(
+      Float32Array.from({ length: B * Hh * Sk * D }, (_, i) => Math.sin(i * 0.07 + 0.3) * 0.5),
+      [B, Hh, Sk, D]
+    )
+
+    using einAttn = tidy(() => {
+      const scores = mul(einsum('bhqd,bhkd->bhqk', q, k), scale)
+      const probs = softmax(scores, { axis: -1 })
+      return einsum('bhqk,bhkd->bhqd', [probs, v])
+    })
+    using refAttn = tidy(() => {
+      const scores = mul(matmul(q, transpose(k, [0, 1, 3, 2])), scale)
+      const probs = softmax(scores, { axis: -1 })
+      return matmul(probs, v)
+    })
+    assert.deepEqual(einAttn.shape, [B, Hh, Sq, D])
+    assertAllClose(einAttn.toTypedArray(), refAttn.toTypedArray(), 1e-5)
+
+    // 2. Vision / DiT 2D patch rearrangement & linear patch embedding via einsum:
+    //    b (h p1) (w p2) c -> b h w (p1 p2 c) -> b (h w) D
+    const Gh = 3
+    const Gw = 4
+    const P = 2
+    const Cin = 3
+    const EmbedD = 8
+    using imgBatch = array(
+      Float32Array.from({ length: B * (Gh * P) * (Gw * P) * Cin }, (_, i) => (i % 19) * 0.1),
+      [B, Gh * P, Gw * P, Cin]
+    )
+    using patchProj = array(
+      Float32Array.from({ length: P * P * Cin * EmbedD }, (_, i) => Math.cos(i * 0.23) * 0.25),
+      [P, P, Cin, EmbedD]
+    )
+
+    using einTokens = tidy(() => {
+      const splitGrid = reshape(imgBatch, [B, Gh, P, Gw, P, Cin])
+      const patchGrid = einsum('bhpwqc->bhwpqc', splitGrid)
+      const projected = einsum('bhwpqc,pqcd->bhwd', patchGrid, patchProj)
+      return reshape(projected, [B, Gh * Gw, EmbedD])
+    })
+    using refTokens = tidy(() => {
+      const splitGrid = reshape(imgBatch, [B, Gh, P, Gw, P, Cin])
+      const flatPatches = reshape(transpose(splitGrid, [0, 1, 3, 2, 4, 5]), [B, Gh * Gw, P * P * Cin])
+      return matmul(flatPatches, reshape(patchProj, [P * P * Cin, EmbedD]))
+    })
+    assert.deepEqual(einTokens.shape, [B, Gh * Gw, EmbedD])
+    assertAllClose(einTokens.toTypedArray(), refTokens.toTypedArray(), 1e-5)
+
+    // 3. 2D Axial RoPE frequency grid construction for Flux DiT / VLM encoders via einsum('i,j->ij', pos, invFreq)
+    const gridH = 4
+    const gridW = 4
+    const halfAxisDim = 4
+    const invFreqJs = Float32Array.from(
+      { length: halfAxisDim },
+      (_, j) => 1.0 / (10000 ** ((2 * j) / (2 * halfAxisDim)))
+    )
+    using posY = arange(0, gridH, 1, { dtype: 'float32' })
+    using posX = arange(0, gridW, 1, { dtype: 'float32' })
+    using invFreq = array(invFreqJs, [halfAxisDim])
+
+    using freqsY = einsum('i,j->ij', posY, invFreq)
+    using freqsX = einsum('i,j->ij', [posX, invFreq])
+    using cosY = cos(freqsY)
+    using sinX = sin(freqsX)
+    assert.deepEqual(freqsY.shape, [gridH, halfAxisDim])
+    assert.deepEqual(freqsX.shape, [gridW, halfAxisDim])
+
+    const expectedFreqsY = new Float32Array(gridH * halfAxisDim)
+    for (let i = 0; i < gridH; i++) {
+      for (let j = 0; j < halfAxisDim; j++) {
+        expectedFreqsY[i * halfAxisDim + j] = i * invFreqJs[j]
+      }
+    }
+    assertAllClose(freqsY.toTypedArray(), expectedFreqsY, 1e-6)
+    assertAllClose(cosY.toTypedArray(), expectedFreqsY.map(Math.cos), 1e-5)
+    assertAllClose(sinX.toTypedArray(), expectedFreqsY.map(Math.sin), 1e-5)
+
+    // 4. putAlongAxis: positive & negative indices on Metal GPU + flat axis: null + broadcast scalar values
+    using baseMat = array([
+      [10, 20, 30, 40],
+      [50, 60, 70, 80]
+    ], { dtype: 'float32' })
+    using negIdx = array([
+      [0, -1],
+      [-2, 1]
+    ], { dtype: 'int32' })
+    using updates = array([
+      [101, 404],
+      [707, 606]
+    ], { dtype: 'float32' })
+
+    using updatedAxis1 = putAlongAxis(baseMat, negIdx, updates, { axis: 1 })
+    assert.deepEqual(updatedAxis1.toArray(), [
+      [101, 20, 30, 404],
+      [50, 606, 707, 80]
+    ])
+    // Original tensor must remain untouched (functional purity)
+    assert.deepEqual(baseMat.toArray(), [
+      [10, 20, 30, 40],
+      [50, 60, 70, 80]
+    ])
+
+    using zeroedCols = putAlongAxis(baseMat, [[-1], [0]], 0, { axis: -1 })
+    assert.deepEqual(zeroedCols.toArray(), [
+      [10, 20, 30, 0],
+      [0, 60, 70, 80]
+    ])
+
+    using flatUpdated = putAlongAxis(baseMat, [0, -1, 3], [999, -999, 333], null)
+    assert.deepEqual(flatUpdated.shape, [2, 4])
+    assert.deepEqual(flatUpdated.toArray(), [
+      [999, 20, 30, 333],
+      [50, 60, 70, -999]
+    ])
+
+    // 5. cumprod: flat, axis, reverse, and exclusive prefix products
+    using factors = array([
+      [1, 2, 3, 4],
+      [2, 3, 4, 5]
+    ], { dtype: 'int32' })
+    using cpInc = cumprod(factors, { axis: 1 })
+    using cpExc = cumprod(factors, { axis: 1, inclusive: false })
+    using cpRev = cumprod(factors, { axis: 1, reverse: true })
+    using vec234 = array([2, 3, 4], { dtype: 'float32' })
+    using cpFlat = cumprod(vec234)
+    assert.deepEqual(cpInc.toArray(), [
+      [1, 2, 6, 24],
+      [2, 6, 24, 120]
+    ])
+    assert.deepEqual(cpExc.toArray(), [
+      [1, 1, 2, 6],
+      [1, 2, 6, 24]
+    ])
+    assert.deepEqual(cpRev.toArray(), [
+      [24, 24, 12, 4],
+      [120, 60, 20, 5]
+    ])
+    assert.deepEqual(cpFlat.toArray(), [2, 6, 24])
+
+    // 6. 0 B active Unified Memory delta across 100 tidy() loops
+    clearCache()
+    const memBefore = memorySnapshot().active
+    for (let step = 0; step < 100; step++) {
+      tidy(() => {
+        const g = einsum('i,j->ij', posY, invFreq)
+        const u = putAlongAxis(g, [[0], [-1], [1], [-2]], 1.0, { axis: 1 })
+        const p = cumprod(u, { axis: -1 })
+        evalSync(p)
+      })
+    }
+    clearCache()
+    assert.equal(memorySnapshot().active - memBefore, 0)
   })
 })
 

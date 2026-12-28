@@ -248,6 +248,163 @@ static napi_value Export_Irfft(napi_env env, napi_callback_info info) {
   return WrapMLXArray(env, out);
 }
 
+// Shared helper for driver.fft2 and driver.ifft2:
+// (real, imagOrNull, nInt32[2], axesInt32[2], normCode) -> { real, imag } (both float32 MLXArray handles)
+static napi_value RunComplexFft2(napi_env env, napi_callback_info info, bool inverse) {
+  const char *op_name = inverse ? "ifft2" : "fft2";
+  napi_value args[5];
+  if (!GetArgs(env, info, 5, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array real_arr;
+  if (!ExtractMLXArray(env, args[0], &real_arr)) return NULL;
+
+  size_t r_ndim = mlx_array_ndim(real_arr);
+  if (r_ndim < 2) {
+    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "2D FFT operations require at least a 2D tensor");
+  }
+
+  napi_valuetype imag_type;
+  if (napi_typeof(env, args[1], &imag_type) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect 2D FFT imaginary operand");
+  }
+
+  bool has_imag = (imag_type != napi_null && imag_type != napi_undefined);
+  mlx_array imag_arr = { NULL };
+  if (has_imag) {
+    if (!ExtractMLXArray(env, args[1], &imag_arr)) return NULL;
+    size_t i_ndim = mlx_array_ndim(imag_arr);
+    if (r_ndim != i_ndim) {
+      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "2D FFT real and imag tensors must have matching shapes");
+    }
+    const int *r_shape = mlx_array_shape(real_arr);
+    const int *i_shape = mlx_array_shape(imag_arr);
+    for (size_t d = 0; d < r_ndim; d++) {
+      if (r_shape[d] != i_shape[d]) {
+        return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "2D FFT real and imag tensors must have matching shapes");
+      }
+    }
+  }
+
+  const int *n_ptr = NULL;
+  size_t n_len = 0;
+  if (!ExtractRawInt32Array(env, args[2], &n_ptr, &n_len)) return NULL;
+  if (n_len != 2 || n_ptr[0] <= 0 || n_ptr[1] <= 0) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "2D FFT requires an Int32Array of 2 positive transform sizes");
+  }
+  int n_vals[2] = { n_ptr[0], n_ptr[1] };
+
+  const int *axes_ptr = NULL;
+  size_t axes_len = 0;
+  if (!ExtractRawInt32Array(env, args[3], &axes_ptr, &axes_len)) return NULL;
+  if (axes_len != 2) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "2D FFT requires an Int32Array of 2 axes");
+  }
+  int norm_axes[2];
+  for (int i = 0; i < 2; i++) {
+    int ax = axes_ptr[i] < 0 ? axes_ptr[i] + (int)r_ndim : axes_ptr[i];
+    if (ax < 0 || ax >= (int)r_ndim) {
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "2D FFT axis is out of bounds for tensor rank");
+    }
+    norm_axes[i] = ax;
+  }
+  if (norm_axes[0] == norm_axes[1]) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "2D FFT axes must be distinct");
+  }
+
+  mlx_fft_norm norm;
+  if (!ExtractFftNormArg(env, args[4], &norm)) return NULL;
+
+  mlx_array real_c = mlx_array_new();
+  mlx_array imag_c = mlx_array_new();
+  mlx_array j_unit = mlx_array_new();
+  mlx_array imag_j = mlx_array_new();
+  mlx_array in_complex = mlx_array_new();
+  mlx_array spec = mlx_array_new();
+  mlx_array out_real = mlx_array_new();
+  mlx_array out_imag = mlx_array_new();
+
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = 0;
+  mlx_array fft_in = real_arr;
+
+  if (has_imag) {
+    j_unit = mlx_array_new_complex(0.0f, 1.0f);
+    status = (j_unit.ctx != NULL && !tls_has_error) ? 0 : 1;
+    if (status == 0) {
+      status = mlx_astype(&real_c, real_arr, MLX_COMPLEX64, g_gpu_stream);
+    }
+    if (status == 0 && !tls_has_error) {
+      status = mlx_astype(&imag_c, imag_arr, MLX_COMPLEX64, g_gpu_stream);
+    }
+    if (status == 0 && !tls_has_error) {
+      status = mlx_multiply(&imag_j, imag_c, j_unit, g_gpu_stream);
+    }
+    if (status == 0 && !tls_has_error) {
+      status = mlx_add(&in_complex, real_c, imag_j, g_gpu_stream);
+      fft_in = in_complex;
+    }
+  }
+
+  if (status == 0 && !tls_has_error) {
+    if (inverse) {
+      status = mlx_fft_ifft2(&spec, fft_in, n_vals, 2, norm_axes, 2, norm, g_gpu_stream);
+    } else {
+      status = mlx_fft_fft2(&spec, fft_in, n_vals, 2, norm_axes, 2, norm, g_gpu_stream);
+    }
+  }
+  if (status == 0 && !tls_has_error) {
+    status = mlx_real(&out_real, spec, g_gpu_stream);
+  }
+  if (status == 0 && !tls_has_error) {
+    status = mlx_imag(&out_imag, spec, g_gpu_stream);
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (real_c.ctx != NULL) mlx_array_free(real_c);
+  if (imag_c.ctx != NULL) mlx_array_free(imag_c);
+  if (j_unit.ctx != NULL) mlx_array_free(j_unit);
+  if (imag_j.ctx != NULL) mlx_array_free(imag_j);
+  if (in_complex.ctx != NULL) mlx_array_free(in_complex);
+  if (spec.ctx != NULL) mlx_array_free(spec);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
+    if (out_real.ctx != NULL) mlx_array_free(out_real);
+    if (out_imag.ctx != NULL) mlx_array_free(out_imag);
+    return NULL;
+  }
+
+  napi_value js_real = WrapMLXArray(env, out_real);
+  if (js_real == NULL) {
+    if (out_imag.ctx != NULL) mlx_array_free(out_imag);
+    return NULL;
+  }
+
+  napi_value js_imag = WrapMLXArray(env, out_imag);
+  if (js_imag == NULL) {
+    return NULL;
+  }
+
+  napi_value out_obj;
+  if (napi_create_object(env, &out_obj) != napi_ok ||
+      napi_set_named_property(env, out_obj, "real", js_real) != napi_ok ||
+      napi_set_named_property(env, out_obj, "imag", js_imag) != napi_ok) {
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Failed to construct %s result object", op_name);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", msg);
+  }
+  return out_obj;
+}
+
+static napi_value Export_Fft2(napi_env env, napi_callback_info info) {
+  return RunComplexFft2(env, info, false);
+}
+
+static napi_value Export_Ifft2(napi_env env, napi_callback_info info) {
+  return RunComplexFft2(env, info, true);
+}
+
 // driver.asStrided(a, shapeInt32, stridesInt32OrBigInt64, offset) -> MLXArray handle
 static napi_value Export_AsStrided(napi_env env, napi_callback_info info) {
   napi_value args[4];
@@ -678,6 +835,8 @@ napi_status RegisterFftConvExports(napi_env env, napi_value exports) {
     MLX_METHOD("rfft", Export_Rfft),
     MLX_METHOD("rfftMagnitude", Export_RfftMagnitude),
     MLX_METHOD("irfft", Export_Irfft),
+    MLX_METHOD("fft2", Export_Fft2),
+    MLX_METHOD("ifft2", Export_Ifft2),
     MLX_METHOD("asStrided", Export_AsStrided),
     MLX_METHOD("stftPad", Export_StftPad),
     MLX_METHOD("conv1d", Export_Conv1d),

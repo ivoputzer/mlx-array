@@ -16,7 +16,10 @@ import {
   argsort,
   argpartition,
   takeAlongAxis,
+  putAlongAxis,
   cumsum,
+  cumprod,
+  einsum,
   repeat,
   tile,
   pad,
@@ -117,6 +120,38 @@ function installLinalgSortMock () {
       return make([src.shape.reduce((a, b) => a * b, 1)], outCode)
     }
     return make(src.shape, outCode)
+  })
+
+  mock.method(driver, 'cumprod', (h, axis, reverse, inclusive, dtypeCode = null) => {
+    const src = live(h)
+    calls.push({ op: 'cumprod', axis, reverse, inclusive, dtypeCode })
+    const outCode = dtypeCode ?? (src.dtypeCode === DTYPE_TO_CODE.bool ? DTYPE_TO_CODE.int32 : src.dtypeCode)
+    if (axis === null) {
+      return make([src.shape.reduce((a, b) => a * b, 1)], outCode)
+    }
+    return make(src.shape, outCode)
+  })
+
+  mock.method(driver, 'putAlongAxis', (aH, idxH, valH, axis) => {
+    const src = live(aH)
+    const idx = live(idxH)
+    const val = live(valH)
+    calls.push({
+      op: 'putAlongAxis',
+      axis,
+      idxShape: idx.shape,
+      idxDtype: idx.dtypeCode,
+      valShape: val.shape,
+      valDtype: val.dtypeCode
+    })
+    return make(src.shape, src.dtypeCode)
+  })
+
+  mock.method(driver, 'einsum', (subscripts, operandHandles) => {
+    const shapes = operandHandles.map(h => live(h).shape)
+    const dt = live(operandHandles[0]).dtypeCode
+    calls.push({ op: 'einsum', subscripts, count: operandHandles.length, shapes })
+    return make([shapes[0][0] ?? 1], dt)
   })
 
   mock.method(driver, 'repeat', (h, repeats, axis) => {
@@ -625,5 +660,106 @@ describe('sorting, indexing, structural & linalg decomposition unit tests (mocke
       () => linalgInv(disposed),
       err => err instanceof MLXError && err.code === ERR_CODES.DISPOSED
     )
+  })
+
+  it('validates einsum, putAlongAxis, and cumprod argument ergonomics and error contracts', () => {
+    const { calls, countAlive } = installLinalgSortMock()
+    using a = zeros([2, 3, 4])
+    using b = zeros([2, 4, 5])
+    const base = countAlive()
+
+    // 1. einsum rest-args and array forms
+    using e1 = einsum('bij,bjk->bik', a, b)
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'einsum',
+      subscripts: 'bij,bjk->bik',
+      count: 2,
+      shapes: [[2, 3, 4], [2, 4, 5]]
+    })
+    using e2 = einsum('bij,bjk->bik', [a, b])
+    assert.equal(calls[calls.length - 1].count, 2)
+    assert.ok(e1 && e2)
+
+    assert.throws(() => einsum('', a), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => einsum('   ', a), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => einsum(123, a), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => einsum('ijk->ikj'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => einsum('ijk->ikj', []), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => einsum('ijk->ikj', 'not-tensor'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+
+    // 2. putAlongAxis: axis mode, flat mode (axis: null), JS arrays / TypedArrays / scalar values, and temp cleanup
+    using mat = zeros([3, 4])
+    using idxTensor = zeros([3, 2], { dtype: 'int32' })
+    using valTensor = ones([3, 2])
+    const putBase = countAlive()
+
+    const p1 = putAlongAxis(mat, idxTensor, valTensor)
+    assert.deepEqual(calls[calls.length - 1].axis, 1)
+    p1.dispose()
+
+    const p2 = putAlongAxis(mat, [[0], [2], [1]], 99.0, { axis: -1 })
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'putAlongAxis',
+      axis: 1,
+      idxShape: [3, 1],
+      idxDtype: DTYPE_TO_CODE.int32,
+      valShape: [],
+      valDtype: DTYPE_TO_CODE.float32
+    })
+    p2.dispose()
+
+    const p3 = putAlongAxis(mat, new Int32Array([0, 5, 11]), new Float32Array([1, 2, 3]), null)
+    assert.deepEqual(calls[calls.length - 1].axis, null)
+    p3.dispose()
+
+    const p4 = putAlongAxis(mat, [1, 2], [7, 8], { axis: null })
+    assert.deepEqual(calls[calls.length - 1].axis, null)
+    p4.dispose()
+
+    assert.equal(countAlive(), putBase, 'putAlongAxis must dispose temporary coerced index/value handles')
+
+    using floatIdx = zeros([3, 1], { dtype: 'float32' })
+    using badRankIdx = zeros([3], { dtype: 'int32' })
+    using badDimIdx = zeros([2, 1], { dtype: 'int32' })
+    using badVal = ones([3, 3])
+    using extraLeadVal = ones([2, 3, 2])
+
+    assert.throws(() => putAlongAxis(mat, floatIdx, 1), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => putAlongAxis(mat, new Float32Array([0, 1]), 1, null), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => putAlongAxis(mat, [[0.5], [1], [2]], 1), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_DTYPE)
+    assert.throws(() => putAlongAxis(mat, 'bad', 1), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => putAlongAxis(mat, idxTensor, {}), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_RESOURCE)
+    assert.throws(() => putAlongAxis(mat, badRankIdx, 1, { axis: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => putAlongAxis(mat, idxTensor, 1, { axis: null }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => putAlongAxis(mat, badDimIdx, 1, { axis: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => putAlongAxis(mat, idxTensor, badVal, { axis: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => putAlongAxis(mat, idxTensor, extraLeadVal, { axis: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.SHAPE_MISMATCH)
+    assert.throws(() => putAlongAxis(mat, idxTensor, 1, { axis: 5 }), err => err instanceof MLXError && err.code === ERR_CODES.OUT_OF_BOUNDS)
+
+    // 3. cumprod options & errors
+    using cpFlat = cumprod(mat)
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'cumprod',
+      axis: null,
+      reverse: false,
+      inclusive: true,
+      dtypeCode: null
+    })
+    using cpAxis = cumprod(mat, { axis: -1, reverse: true, inclusive: false, dtype: 'float32' })
+    assert.deepEqual(calls[calls.length - 1], {
+      op: 'cumprod',
+      axis: 1,
+      reverse: true,
+      inclusive: false,
+      dtypeCode: DTYPE_TO_CODE.float32
+    })
+    using cpNum = cumprod(mat, 0)
+    assert.equal(calls[calls.length - 1].axis, 0)
+    assert.ok(cpFlat && cpAxis && cpNum)
+    assert.ok(countAlive() >= base)
+
+    assert.throws(() => cumprod(mat, { reverse: 'no' }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => cumprod(mat, { inclusive: 1 }), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
+    assert.throws(() => cumprod(mat, [0]), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
   })
 })

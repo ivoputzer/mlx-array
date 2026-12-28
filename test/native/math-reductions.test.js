@@ -21,6 +21,7 @@ const {
   lessEqual,
   greater,
   greaterEqual,
+  atan2,
   neg,
   abs,
   sqrt,
@@ -28,19 +29,33 @@ const {
   square,
   exp,
   log,
+  log1p,
+  expm1,
   sin,
   cos,
+  floor,
+  ceil,
+  round,
+  sign,
+  isnan,
+  isinf,
+  isfinite,
   where,
   clip,
   sum,
   mean,
   min,
   max,
+  logsumexp,
   variance,
   std,
   norm,
   argmax,
-  argmin
+  argmin,
+  tidy,
+  evalSync,
+  clearCache,
+  memorySnapshot
 } = mx
 
 function assertAllClose (actual, expected, atol = 1e-5) {
@@ -195,5 +210,124 @@ describe('native Metal elementwise math, broadcasting, masking & reductions', { 
 
     using flatMin = argmin(scores)
     assert.equal(flatMin.item(), 0)
+  })
+
+  it('computes v0.3 extended math (log1p, expm1, atan2, floor, ceil, round, sign), IEEE predicates, and stable logsumexp on Metal GPU', () => {
+    // 1. log1p & expm1 accuracy including tiny values (no catastrophic cancellation)
+    const tiny = [1e-6, -1e-6, 0.0]
+    using tinyArr = array(tiny)
+    assertAllClose(Array.from(log1p(tinyArr).toTypedArray()), tiny.map(v => Math.log1p(v)), 1e-10)
+    assertAllClose(Array.from(expm1(tinyArr).toTypedArray()), tiny.map(v => Math.expm1(v)), 1e-10)
+
+    const med = [0.5, 2.0]
+    using medArr = array(med)
+    assertAllClose(Array.from(log1p(medArr).toTypedArray()), med.map(v => Math.log1p(v)), 1e-5)
+    assertAllClose(Array.from(expm1(medArr).toTypedArray()), med.map(v => Math.expm1(v)), 5e-5)
+    const sArr = tinyArr
+
+    // 2. atan2 across all 4 quadrants + JS scalar coercion on either operand
+    const ys = [1.0, 1.0, -1.0, -1.0, 0.0]
+    const xs = [1.0, -1.0, -1.0, 1.0, -1.0]
+    using yT = array(ys)
+    using xT = array(xs)
+    assertAllClose(
+      Array.from(atan2(yT, xT).toTypedArray()),
+      ys.map((y, i) => Math.atan2(y, xs[i])),
+      1e-5
+    )
+    assertAllClose(
+      Array.from(atan2(yT, 1.0).toTypedArray()),
+      ys.map(y => Math.atan2(y, 1.0)),
+      1e-5
+    )
+    assertAllClose(
+      Array.from(atan2(0.0, xT).toTypedArray()),
+      xs.map(x => Math.atan2(0.0, x)),
+      1e-5
+    )
+
+    // 3. floor, ceil, round (decimals = 0, >0, <0, options object), and sign
+    const vals = [-2.75, -1.5, -0.0, 0.0, 1.234, 25.6]
+    using vT = array(vals)
+    assertAllClose(Array.from(floor(vT).toTypedArray()), vals.map(v => Math.floor(v)))
+    assertAllClose(Array.from(ceil(vT).toTypedArray()), vals.map(v => Math.ceil(v)))
+    assertAllClose(Array.from(round(vT).toTypedArray()), [-3, -2, 0, 0, 1, 26])
+    assertAllClose(Array.from(round(vT, 2).toTypedArray()), [-2.75, -1.5, 0, 0, 1.23, 25.6], 1e-4)
+    assertAllClose(Array.from(round(vT, { decimals: -1 }).toTypedArray()), [-0, -0, 0, 0, 0, 30], 1e-4)
+    assertAllClose(Array.from(sign(vT).toTypedArray()), [-1, -1, 0, 0, 1, 1])
+
+    // 4. isnan, isinf, isfinite on NaN, ±Infinity, ±0.0 (float32, float16, and int32)
+    using edgeF32 = array([NaN, Infinity, -Infinity, -0.0, 0.0, 42.5])
+    assert.deepEqual(isnan(edgeF32).toArray(), [true, false, false, false, false, false])
+    assert.deepEqual(isinf(edgeF32).toArray(), [false, true, true, false, false, false])
+    assert.deepEqual(isfinite(edgeF32).toArray(), [false, false, false, true, true, true])
+
+    using edgeF16 = edgeF32.astype('float16')
+    assert.deepEqual(edgeF16.isnan().toArray(), [true, false, false, false, false, false])
+    assert.deepEqual(edgeF16.isinf().toArray(), [false, true, true, false, false, false])
+    assert.deepEqual(edgeF16.isfinite().toArray(), [false, false, false, true, true, true])
+
+    using ints = array([-5, 0, 7], { dtype: 'int32' })
+    assert.deepEqual(isnan(ints).toArray(), [false, false, false])
+    assert.deepEqual(isinf(ints).toArray(), [false, false, false])
+    assert.deepEqual(isfinite(ints).toArray(), [true, true, true])
+
+    // 5. logsumexp: large values [1000, 1001, 1002] AND all--Infinity masked row in float32 & float16
+    const expectedLarge = 1002 + Math.log(Math.exp(-2) + Math.exp(-1) + 1)
+    using largeF32 = array([1000, 1001, 1002], { dtype: 'float32' })
+    assertAllClose([logsumexp(largeF32).item()], [expectedLarge], 1e-4)
+
+    using largeF16 = array([1000, 1001, 1002], { dtype: 'float16' })
+    const lse16Val = logsumexp(largeF16).item()
+    assert.equal(Number.isFinite(lse16Val), true, 'float16 logsumexp([1000, 1001, 1002]) must not overflow')
+    assert.ok(Math.abs(lse16Val - expectedLarge) < 1.0)
+
+    using maskedRowsF32 = array([
+      [-Infinity, -Infinity, -Infinity],
+      [0.0, 0.0, 0.0],
+      [1000.0, 1001.0, 1002.0]
+    ], { dtype: 'float32' })
+    using lseLastF32 = logsumexp(maskedRowsF32, { axis: -1, keepDims: true })
+    assert.deepEqual(lseLastF32.shape, [3, 1])
+    assertAllClose(
+      Array.from(lseLastF32.toFloat32Array()),
+      [-Infinity, Math.log(3), expectedLarge],
+      1e-4
+    )
+
+    // Non-last axis reduction (axis: 0) with -Infinity entries
+    using maskedColsF32 = maskedRowsF32.T
+    using lseAxis0 = logsumexp(maskedColsF32, { axis: 0 })
+    assertAllClose(
+      Array.from(lseAxis0.toFloat32Array()),
+      [-Infinity, Math.log(3), expectedLarge],
+      1e-4
+    )
+
+    using maskedRowsF16 = maskedRowsF32.astype('float16')
+    using lseLastF16 = logsumexp(maskedRowsF16, { axis: -1 })
+    const f16RowVals = Array.from(lseLastF16.toFloat32Array())
+    assert.equal(f16RowVals[0], -Infinity, 'all--Infinity row in float16 must yield -Infinity, not NaN')
+    assert.ok(Math.abs(f16RowVals[1] - Math.log(3)) < 5e-3)
+    assert.ok(Math.abs(f16RowVals[2] - expectedLarge) < 1.0)
+
+    // 6. 0 B Unified Memory leak across 100 tidy() iterations
+    tidy(() => {
+      const w = logsumexp(round(atan2(expm1(log1p(sArr)), 1.0), 3))
+      evalSync(w)
+    })
+    clearCache()
+    const baseMem = memorySnapshot().active
+    for (let i = 0; i < 100; i++) {
+      tidy(() => {
+        const tmp = round(atan2(expm1(log1p(sArr)), 0.5), 2)
+        const mask = isfinite(tmp)
+        const filtered = where(mask, tmp, -Infinity)
+        const out = logsumexp(filtered)
+        evalSync(out)
+      })
+    }
+    clearCache()
+    assert.equal(memorySnapshot().active - baseMem, 0)
   })
 })

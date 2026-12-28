@@ -171,6 +171,83 @@ static napi_value Export_TakeAlongAxis(napi_env env, napi_callback_info info) {
   return WrapMLXArray(env, out);
 }
 
+static napi_value Export_PutAlongAxis(napi_env env, napi_callback_info info) {
+  napi_value args[4];
+  if (!GetArgs(env, info, 4, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a, indices, values;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+  if (!ExtractMLXArray(env, args[1], &indices)) return NULL;
+  if (!ExtractMLXArray(env, args[2], &values)) return NULL;
+
+  napi_valuetype ax_type;
+  if (napi_typeof(env, args[3], &ax_type) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect putAlongAxis axis argument");
+  }
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    size_t orig_ndim = mlx_array_ndim(a);
+    const int *orig_shape = mlx_array_shape(a);
+    int stack_shape[32];
+    int *heap_shape = NULL;
+    int *shape_buf = stack_shape;
+    if (orig_ndim > 32) {
+      heap_shape = (int *)malloc(sizeof(int) * orig_ndim);
+      if (heap_shape == NULL) {
+        return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory copying tensor shape");
+      }
+      shape_buf = heap_shape;
+    }
+    for (size_t d = 0; d < orig_ndim; d++) {
+      shape_buf[d] = orig_shape[d];
+    }
+
+    mlx_array flat_a = mlx_array_new();
+    mlx_array flat_out = mlx_array_new();
+    int dummy = 0;
+
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = mlx_flatten(&flat_a, a, 0, -1, g_gpu_stream);
+    if (status == 0 && !tls_has_error) {
+      status = mlx_put_along_axis(&flat_out, flat_a, indices, values, 0, g_gpu_stream);
+    }
+    if (status == 0 && !tls_has_error) {
+      status = mlx_reshape(
+        &out,
+        flat_out,
+        orig_ndim > 0 ? shape_buf : &dummy,
+        orig_ndim,
+        g_gpu_stream
+      );
+    }
+    pthread_mutex_unlock(&g_eval_mutex);
+
+    if (flat_a.ctx != NULL) mlx_array_free(flat_a);
+    if (flat_out.ctx != NULL) mlx_array_free(flat_out);
+    if (heap_shape != NULL) free(heap_shape);
+  } else {
+    int32_t axis = 0;
+    if (napi_get_value_int32(env, args[3], &axis) != napi_ok) {
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "putAlongAxis axis must be an integer or null");
+    }
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = mlx_put_along_axis(&out, a, indices, values, (int)axis, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
 static napi_value Export_Cumsum(napi_env env, napi_callback_info info) {
   size_t argc = 5;
   napi_value args[5];
@@ -225,6 +302,136 @@ static napi_value Export_Cumsum(napi_env env, napi_callback_info info) {
   }
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Cumprod(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value args[5];
+  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 4) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to cumprod");
+  }
+  if (!EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  napi_valuetype ax_type;
+  if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect cumprod axis argument");
+  }
+
+  bool reverse = false;
+  bool inclusive = true;
+  if (napi_get_value_bool(env, args[2], &reverse) != napi_ok ||
+      napi_get_value_bool(env, args[3], &inclusive) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "cumprod reverse and inclusive must be booleans");
+  }
+
+  mlx_optional_dtype opt_dtype = { MLX_FLOAT32, false };
+  if (argc >= 5) {
+    napi_valuetype dt_type;
+    if (napi_typeof(env, args[4], &dt_type) == napi_ok &&
+        dt_type != napi_null &&
+        dt_type != napi_undefined) {
+      if (!ExtractDtypeArg(env, args[4], &opt_dtype.value)) return NULL;
+      opt_dtype.has_value = true;
+    }
+  }
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = mlx_cumprod(&out, a, reverse, inclusive, opt_dtype, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    int32_t axis = 0;
+    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "cumprod axis must be an integer or null");
+    }
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = mlx_cumprod_axis(&out, a, (int)axis, reverse, inclusive, opt_dtype, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
+    if (out.ctx != NULL) mlx_array_free(out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+static napi_value Export_Einsum(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args)) return NULL;
+  if (!EnsureMetalReady(env)) return NULL;
+
+  napi_valuetype sub_type;
+  if (napi_typeof(env, args[0], &sub_type) != napi_ok || sub_type != napi_string) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "einsum subscripts must be a string");
+  }
+
+  size_t sub_len = 0;
+  if (napi_get_value_string_utf8(env, args[0], NULL, 0, &sub_len) != napi_ok || sub_len == 0) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "einsum subscripts must be a non-empty string");
+  }
+
+  char stack_sub[256];
+  char *heap_sub = NULL;
+  char *sub_ptr = stack_sub;
+  if (sub_len + 1 > sizeof(stack_sub)) {
+    heap_sub = (char *)malloc(sub_len + 1);
+    if (heap_sub == NULL) {
+      return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory reading einsum subscripts");
+    }
+    sub_ptr = heap_sub;
+  }
+
+  size_t copied = 0;
+  if (napi_get_value_string_utf8(env, args[0], sub_ptr, sub_len + 1, &copied) != napi_ok) {
+    if (heap_sub != NULL) free(heap_sub);
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to read einsum subscripts string");
+  }
+
+  mlx_vector_array vec = { NULL };
+  uint32_t op_len = 0;
+  if (!ExtractVectorArrayFromJS(env, args[1], &vec, &op_len)) {
+    if (heap_sub != NULL) free(heap_sub);
+    return NULL;
+  }
+  if (op_len == 0) {
+    if (vec.ctx != NULL) mlx_vector_array_free(vec);
+    if (heap_sub != NULL) free(heap_sub);
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "einsum requires at least one operand tensor");
+  }
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = mlx_einsum(&out, sub_ptr, vec, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  mlx_vector_array_free(vec);
+  if (heap_sub != NULL) free(heap_sub);
+
+  const char *fallback_code = "MLX_ERR_INVALID_ARG";
+  if ((status != 0 || tls_has_error) &&
+      (strstr(tls_mlx_error, "shape") != NULL ||
+       strstr(tls_mlx_error, "size") != NULL ||
+       strstr(tls_mlx_error, "dimension") != NULL ||
+       strstr(tls_mlx_error, "Dimension") != NULL ||
+       strstr(tls_mlx_error, "broadcast") != NULL)) {
+    fallback_code = "MLX_ERR_SHAPE_MISMATCH";
+  }
+
+  if (!CheckMLXStatus(env, status, fallback_code)) {
     if (out.ctx != NULL) mlx_array_free(out);
     return NULL;
   }
@@ -613,7 +820,10 @@ napi_status RegisterLinalgSortExports(napi_env env, napi_value exports) {
     MLX_METHOD("argsort", Export_Argsort),
     MLX_METHOD("argpartition", Export_Argpartition),
     MLX_METHOD("takeAlongAxis", Export_TakeAlongAxis),
+    MLX_METHOD("putAlongAxis", Export_PutAlongAxis),
     MLX_METHOD("cumsum", Export_Cumsum),
+    MLX_METHOD("cumprod", Export_Cumprod),
+    MLX_METHOD("einsum", Export_Einsum),
     MLX_METHOD("repeat", Export_Repeat),
     MLX_METHOD("tile", Export_Tile),
     MLX_METHOD("pad", Export_Pad),
