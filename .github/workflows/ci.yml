@@ -106,7 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24, 26]
+        node: [24, 26]
     steps:
       - uses: actions/checkout@v7
 
@@ -183,7 +183,7 @@ jobs:
 
       - name: Publish to npm (OIDC Trusted Publishing)
         if: steps.gate.outputs.publish == 'true'
-        run: npm publish --provenance --access public --latest
+        run: npm publish --provenance --access public
 
       - name: Create GitHub release
         if: steps.gate.outputs.publish == 'true'

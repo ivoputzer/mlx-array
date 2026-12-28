@@ -2,9 +2,9 @@
 
 Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math for **Node.js**, bridging V8 JavaScript and Apple's **MLX** Metal GPU engine via an ultra-thin C Node-API (`N-API v8`) addon.
 
-- **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 22.16.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
+- **Zero runtime dependencies** (`"dependencies": {}`), pure ESM, built for Node.js `>= 24.0.0` on Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`).
 - **Focused AI & media surface**: implements the sharp, high-leverage tensor primitives needed for **Semantic Embeddings & RAG**, **Vision/Audio Media Preparation**, and **Safetensors / NPY Disk I/O**—without a 2,000-method Python clone.
-- **Deterministic Unified Memory lifecycle**: first-class Node 22+ `using` (`[Symbol.dispose]`), `tidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
+- **Deterministic Unified Memory lifecycle**: first-class Node 24+ `using` (`[Symbol.dispose]`), `tidy()` intermediate graph scoping, tombstoned destructors, and V8 external memory pressure accounting.
 - **Never crashes the Node process**: lazy Metal device initialization (`import 'mlx-array'` succeeds even on headless/sandboxed CI without a GPU) and thread-local `mlx-c` exception trapping turning every invalid shape, dtype, or path into a typed `MLXError` (`err.code = 'MLX_ERR_*'`).
 
 ---
@@ -12,7 +12,7 @@ Zero-dependency, Apple-Silicon-native (`darwin-arm64`) tensor and matrix math fo
 ## Requirements & Installation
 
 - **OS / Architecture**: macOS 14.0+ on Apple Silicon (`darwin-arm64`)
-- **Node.js**: `>= 22.16.0`
+- **Node.js**: `>= 24.0.0`
 
 ```bash
 npm install mlx-array
@@ -25,7 +25,7 @@ npm install mlx-array
 ```js
 import { array, matmul, transpose, softmax, tidy } from 'mlx-array'
 
-// 1. Explicit Resource Management (Node 22+ `using`)
+// 1. Explicit Resource Management (Node 24+ `using`)
 // Automatically releases Unified Memory when `a`, `b`, and `c` leave scope.
 using a = array([1, 2, 3, 4], [2, 2])
 using b = array([5, 6, 7, 8], [2, 2])

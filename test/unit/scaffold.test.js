@@ -13,10 +13,10 @@ describe('package scaffold invariants', () => {
     assert.deepEqual(pkg.dependencies, {})
   })
 
-  it('targets darwin arm64 and Node >= 22.16.0', () => {
+  it('targets darwin arm64 and Node >= 24.0.0', () => {
     assert.deepEqual(pkg.os, ['darwin'])
     assert.deepEqual(pkg.cpu, ['arm64'])
-    assert.equal(pkg.engines?.node, '>=22.16.0')
+    assert.equal(pkg.engines?.node, '>=24.0.0')
   })
 
   it('whitelists strictly runtime and type entry files for npm pack', () => {
