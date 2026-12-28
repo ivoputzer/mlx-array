@@ -5,3 +5,4 @@ mlx.node
 *.metallib
 *.tgz
 lcov.info
+coverage/
