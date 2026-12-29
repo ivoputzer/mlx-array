@@ -23,7 +23,6 @@ jobs:
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npm' || '' }}
 
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       CMAKE_C_COMPILER_LAUNCHER: "ccache"
@@ -40,7 +39,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: lts/*
           registry-url: https://registry.npmjs.org
           cache: npm
 
