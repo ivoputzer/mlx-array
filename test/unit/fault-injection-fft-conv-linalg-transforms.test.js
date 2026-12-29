@@ -43,7 +43,9 @@ import {
   compile,
   enableCompile,
   disableCompile,
-  setCompileMode
+  setCompileMode,
+  treeFlatten,
+  treeUnflatten
 } from '../../index.js'
 
 function installAdvancedDriverMocks () {
@@ -192,10 +194,12 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
 
       fft2({ real: m4 })
       fft2(m4, undefined, { axes: Int32Array.of(0, 1), s: Int32Array.of(4, 4) })
+      assert.throws(() => fft2({}), err => err.code === ERR_CODES.INVALID_RESOURCE)
+      assert.throws(() => fft2({ imag: m4 }), err => err.code === ERR_CODES.INVALID_RESOURCE)
       assert.throws(() => fft2(m4, { axes: 'bad' }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => fft2(new MLXArray(makeHandle([0, 4]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
-      // stftMagnitude validation, nFft=1 center (padWidth=0), float16 customWindow, winLength < nFft
+      // stftMagnitude validation, nFft=1 center (padWidth=0), string center padMode, float16 customWindow, winLength < nFft
       assert.throws(() => stftMagnitude(new MLXArray(makeHandle([1, 2, 3]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => stftMagnitude(new MLXArray(makeHandle([0, 16]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => stftMagnitude(v4, { nFft: 0 }), err => err.code === ERR_CODES.INVALID_ARG)
@@ -204,6 +208,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       assert.throws(() => stftMagnitude(new MLXArray(makeHandle([0])), { center: true }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
       stftMagnitude(v4, { nFft: 1, hopLength: 1, center: true })
+      stftMagnitude(v4, { nFft: 4, hopLength: 2, center: 'reflect' })
       const winF16 = new MLXArray(makeHandle([2], DTYPE_TO_CODE.float16))
       stftMagnitude(v4, { nFft: 4, winLength: 2, hopLength: 1, window: winF16 })
       const winF32 = new MLXArray(makeHandle([2], DTYPE_TO_CODE.float32))
@@ -259,16 +264,24 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       conv2d(x2, w2, { stride: Int32Array.of(1, 1), bias: b2 })
 
       // conv1d / conv2d / convTranspose1d / convTranspose2d / upsampleNearest2d validation branches
+      const bad2d = new MLXArray(makeHandle([2, 4]))
       assert.throws(() => conv1d(new MLXArray(makeHandle([1, 4, 0])), new MLXArray(makeHandle([2, 2, 0]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => conv1d(x1, w1, { weightLayout: 'BAD' }), err => err.code === ERR_CODES.INVALID_ARG)
-      assert.throws(() => conv1d(x1, new MLXArray(makeHandle([3, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => conv1d(bad2d, w1, { layout: 'NCL' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => conv1d(x1, bad2d), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => conv1d(x1, bad2d, { weightLayout: 'OIK' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => conv1d(x1, new MLXArray(makeHandle([3, 0, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
+      assert.throws(() => conv2d(x2, w2, { padding: -1 }), err => err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => conv2d(x2, w2, { stride: [1, 0] }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => conv2d(x2, w2, { weightLayout: 'BAD' }), err => err.code === ERR_CODES.INVALID_ARG)
-      assert.throws(() => conv2d(x2, new MLXArray(makeHandle([3, 2, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => conv2d(x1, w2, { layout: 'NCHW' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => conv2d(x2, x1), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => conv2d(x2, x1, { weightLayout: 'OIHW' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => conv2d(x2, new MLXArray(makeHandle([3, 0, 2, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => conv2d(new MLXArray(makeHandle([1, 1, 1, 2])), w2), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
+      assert.throws(() => convTranspose1d(bad2d, w1, { layout: 'NCL' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => convTranspose1d(new MLXArray(makeHandle([1, 0, 2])), w1), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(
         () => convTranspose1d(new MLXArray(makeHandle([1, 4, 3])), new MLXArray(makeHandle([3, 2, 2])), { weightLayout: 'IOK', groups: 2 }),
@@ -276,6 +289,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       )
       assert.throws(() => convTranspose1d(x1, new MLXArray(makeHandle([3, 0, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
+      assert.throws(() => convTranspose2d(x1, w2, { layout: 'NCHW' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => convTranspose2d(new MLXArray(makeHandle([1, 0, 4, 2])), w2), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(
         () => convTranspose2d(new MLXArray(makeHandle([1, 4, 4, 3])), new MLXArray(makeHandle([3, 2, 2, 2])), { weightLayout: 'IOHW', groups: 2 }),
@@ -283,6 +297,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       )
       assert.throws(() => convTranspose2d(x2, new MLXArray(makeHandle([3, 0, 2, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
+      assert.throws(() => upsampleNearest2d(x1, { layout: 'NCHW' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => upsampleNearest2d(new MLXArray(makeHandle([1, 0, 4, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       upsampleNearest2d(x2, { scaleFactor: 1 })
 
@@ -338,6 +353,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       pad(m2, [Int32Array.of(1, 1), Int32Array.of(1, 1)])
       assert.throws(() => pad(m2, 1, null), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => pad(new MLXArray(makeHandle([0, 2])), 1, { mode: 'edge' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+      assert.throws(() => pad(new MLXArray(makeHandle([0])), [[0, 1]], { mode: 'edge' }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
       const i64 = new MLXArray(makeHandle([2], DTYPE_TO_CODE.int64))
       pad(i64, 1, { value: 7n })
@@ -423,7 +439,8 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       const s0 = new MLXArray(makeHandle([]))
       const x = new MLXArray(makeHandle([2]))
 
-      // Null-prototype options object in grad/valueAndGrad & stopGradient method + fault
+      // Null-prototype options object in grad/valueAndGrad, non-array treeUnflatten leaves, & stopGradient method + fault
+      assert.throws(() => treeUnflatten(treeFlatten(x).treedef, 'not-an-array'), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       x.stopGradient()
       const mStop = mock.method(driver, 'stopGradient', () => { throw new Error('stop err') })
       assert.throws(() => stopGradient(x), err => err.code === ERR_CODES.EVAL_FAILED)

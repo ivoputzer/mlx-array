@@ -158,8 +158,13 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
       assert.throws(() => fastRope(r3, 4, null), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => fastRope(r3, 4, { traditional: 'yes' }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => fastRope(r3, 4, { scale: 0 }), err => err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => fastRope(r3, 4, { freqs: new MLXArray(makeHandle([1])) }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       assert.throws(() => fastRope(r3, 4, { base: null }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => fastRope(r3, 4, { base: -10 }), err => err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(
+        () => fastRope(r3, 4, { offset: new MLXArray(makeHandle([5], DTYPE_TO_CODE.int32)) }),
+        err => err.code === ERR_CODES.SHAPE_MISMATCH
+      )
       assert.throws(() => fastRope(r3, 4, { offset: 'bad' }), err => err.code === ERR_CODES.INVALID_ARG)
 
       // fastScaledDotProductAttention validation branches
@@ -191,6 +196,7 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
 
       // fastMetalKernel & MLXMetalKernel edge cases
       assert.throws(() => new MLXMetalKernel(null, { name: 'k', inputNames: [], outputNames: ['o'] }), err => err.code === ERR_CODES.INVALID_RESOURCE)
+      assert.throws(() => fastMetalKernel({ name: 'k', inputNames: 'bad', outputNames: ['o'], source: 'o[0]=1;' }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => fastMetalKernel({ name: 'k', inputNames: ['1bad'], outputNames: ['o'], source: 'o[0]=1;' }), err => err.code === ERR_CODES.INVALID_ARG)
 
       const nullProtoSpec = Object.assign(Object.create(null), {
@@ -212,6 +218,7 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
         threadgroup: Int32Array.of(2)
       })
       kernel.execute([], nullProtoCfg)
+      assert.throws(() => kernel.execute('not-an-array', nullProtoCfg), err => err.code === ERR_CODES.INVALID_ARG)
 
       class BadCfg {}
       assert.throws(() => kernel.execute([], new BadCfg()), err => err.code === ERR_CODES.INVALID_ARG)
@@ -285,7 +292,12 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
       assert.throws(() => quantize(wFloat, new BadOpts()), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => quantize(wFloat, { groupSize: 0 }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => quantize(wFloat, { bits: -1 }), err => err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => quantize(wFloat, { mode: 'mxfp4', groupSize: 64 }), err => err.code === ERR_CODES.INVALID_ARG)
       assert.throws(() => quantize(new MLXArray(makeHandle([64]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+
+      const u8Scales = new MLXArray(makeHandle([2, 2], DTYPE_TO_CODE.uint8))
+      assert.throws(() => dequantize(wPacked, u8Scales, biases, { mode: 'mxfp4' }), err => err.code === ERR_CODES.INVALID_ARG)
+      assert.throws(() => dequantize(wPacked, scales, null, { mode: 'mxfp4' }), err => err.code === ERR_CODES.INVALID_DTYPE)
 
       // splitBiasesAndOptions & validateQuantizedTensors edge cases
       assert.throws(() => dequantize(wPacked, scales, 123), err => err.code === ERR_CODES.INVALID_RESOURCE)

@@ -397,6 +397,7 @@ describe('Phase 1 Lane C: native Metal GPU FFT, STFT & Convolution verification'
 
     // Warmup iteration so Metal pipelines & caches are initialized
     tidy(runStep)
+    clearCache()
     const baselineActive = memorySnapshot().active
 
     for (let iter = 0; iter < 200; iter++) {
@@ -410,6 +411,7 @@ describe('Phase 1 Lane C: native Metal GPU FFT, STFT & Convolution verification'
       await evalAsync(rec)
     })
 
+    clearCache()
     const finalActive = memorySnapshot().active
     assert.equal(
       finalActive,

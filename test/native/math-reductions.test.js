@@ -216,71 +216,75 @@ describe('native Metal elementwise math, broadcasting, masking & reductions', { 
     // 1. log1p & expm1 accuracy including tiny values (no catastrophic cancellation)
     const tiny = [1e-6, -1e-6, 0.0]
     using tinyArr = array(tiny)
-    assertAllClose(Array.from(log1p(tinyArr).toTypedArray()), tiny.map(v => Math.log1p(v)), 1e-10)
-    assertAllClose(Array.from(expm1(tinyArr).toTypedArray()), tiny.map(v => Math.expm1(v)), 1e-10)
-
-    const med = [0.5, 2.0]
-    using medArr = array(med)
-    assertAllClose(Array.from(log1p(medArr).toTypedArray()), med.map(v => Math.log1p(v)), 1e-5)
-    assertAllClose(Array.from(expm1(medArr).toTypedArray()), med.map(v => Math.expm1(v)), 5e-5)
     const sArr = tinyArr
+    tidy(() => {
+      assertAllClose(Array.from(log1p(tinyArr).toTypedArray()), tiny.map(v => Math.log1p(v)), 1e-10)
+      assertAllClose(Array.from(expm1(tinyArr).toTypedArray()), tiny.map(v => Math.expm1(v)), 1e-10)
 
-    // 2. atan2 across all 4 quadrants + JS scalar coercion on either operand
-    const ys = [1.0, 1.0, -1.0, -1.0, 0.0]
-    const xs = [1.0, -1.0, -1.0, 1.0, -1.0]
-    using yT = array(ys)
-    using xT = array(xs)
-    assertAllClose(
-      Array.from(atan2(yT, xT).toTypedArray()),
-      ys.map((y, i) => Math.atan2(y, xs[i])),
-      1e-5
-    )
-    assertAllClose(
-      Array.from(atan2(yT, 1.0).toTypedArray()),
-      ys.map(y => Math.atan2(y, 1.0)),
-      1e-5
-    )
-    assertAllClose(
-      Array.from(atan2(0.0, xT).toTypedArray()),
-      xs.map(x => Math.atan2(0.0, x)),
-      1e-5
-    )
+      const med = [0.5, 2.0]
+      const medArr = array(med)
+      assertAllClose(Array.from(log1p(medArr).toTypedArray()), med.map(v => Math.log1p(v)), 1e-5)
+      assertAllClose(Array.from(expm1(medArr).toTypedArray()), med.map(v => Math.expm1(v)), 5e-5)
 
-    // 3. floor, ceil, round (decimals = 0, >0, <0, options object), and sign
-    const vals = [-2.75, -1.5, -0.0, 0.0, 1.234, 25.6]
-    using vT = array(vals)
-    assertAllClose(Array.from(floor(vT).toTypedArray()), vals.map(v => Math.floor(v)))
-    assertAllClose(Array.from(ceil(vT).toTypedArray()), vals.map(v => Math.ceil(v)))
-    assertAllClose(Array.from(round(vT).toTypedArray()), [-3, -2, 0, 0, 1, 26])
-    assertAllClose(Array.from(round(vT, 2).toTypedArray()), [-2.75, -1.5, 0, 0, 1.23, 25.6], 1e-4)
-    assertAllClose(Array.from(round(vT, { decimals: -1 }).toTypedArray()), [-0, -0, 0, 0, 0, 30], 1e-4)
-    assertAllClose(Array.from(sign(vT).toTypedArray()), [-1, -1, 0, 0, 1, 1])
+      // 2. atan2 across all 4 quadrants + JS scalar coercion on either operand
+      const ys = [1.0, 1.0, -1.0, -1.0, 0.0]
+      const xs = [1.0, -1.0, -1.0, 1.0, -1.0]
+      const yT = array(ys)
+      const xT = array(xs)
+      assertAllClose(
+        Array.from(atan2(yT, xT).toTypedArray()),
+        ys.map((y, i) => Math.atan2(y, xs[i])),
+        1e-5
+      )
+      assertAllClose(
+        Array.from(atan2(yT, 1.0).toTypedArray()),
+        ys.map(y => Math.atan2(y, 1.0)),
+        1e-5
+      )
+      assertAllClose(
+        Array.from(atan2(0.0, xT).toTypedArray()),
+        xs.map(x => Math.atan2(0.0, x)),
+        1e-5
+      )
 
-    // 4. isnan, isinf, isfinite on NaN, ±Infinity, ±0.0 (float32, float16, and int32)
-    using edgeF32 = array([NaN, Infinity, -Infinity, -0.0, 0.0, 42.5])
-    assert.deepEqual(isnan(edgeF32).toArray(), [true, false, false, false, false, false])
-    assert.deepEqual(isinf(edgeF32).toArray(), [false, true, true, false, false, false])
-    assert.deepEqual(isfinite(edgeF32).toArray(), [false, false, false, true, true, true])
+      // 3. floor, ceil, round (decimals = 0, >0, <0, options object), and sign
+      const vals = [-2.75, -1.5, -0.0, 0.0, 1.234, 25.6]
+      const vT = array(vals)
+      assertAllClose(Array.from(floor(vT).toTypedArray()), vals.map(v => Math.floor(v)))
+      assertAllClose(Array.from(ceil(vT).toTypedArray()), vals.map(v => Math.ceil(v)))
+      assertAllClose(Array.from(round(vT).toTypedArray()), [-3, -2, 0, 0, 1, 26])
+      assertAllClose(Array.from(round(vT, 2).toTypedArray()), [-2.75, -1.5, 0, 0, 1.23, 25.6], 1e-4)
+      assertAllClose(Array.from(round(vT, { decimals: -1 }).toTypedArray()), [-0, -0, 0, 0, 0, 30], 1e-4)
+      assertAllClose(Array.from(sign(vT).toTypedArray()), [-1, -1, 0, 0, 1, 1])
 
-    using edgeF16 = edgeF32.astype('float16')
-    assert.deepEqual(edgeF16.isnan().toArray(), [true, false, false, false, false, false])
-    assert.deepEqual(edgeF16.isinf().toArray(), [false, true, true, false, false, false])
-    assert.deepEqual(edgeF16.isfinite().toArray(), [false, false, false, true, true, true])
+      // 4. isnan, isinf, isfinite on NaN, ±Infinity, ±0.0 (float32, float16, and int32)
+      const edgeF32 = array([NaN, Infinity, -Infinity, -0.0, 0.0, 42.5])
+      assert.deepEqual(isnan(edgeF32).toArray(), [true, false, false, false, false, false])
+      assert.deepEqual(isinf(edgeF32).toArray(), [false, true, true, false, false, false])
+      assert.deepEqual(isfinite(edgeF32).toArray(), [false, false, false, true, true, true])
 
-    using ints = array([-5, 0, 7], { dtype: 'int32' })
-    assert.deepEqual(isnan(ints).toArray(), [false, false, false])
-    assert.deepEqual(isinf(ints).toArray(), [false, false, false])
-    assert.deepEqual(isfinite(ints).toArray(), [true, true, true])
+      const edgeF16 = edgeF32.astype('float16')
+      assert.deepEqual(edgeF16.isnan().toArray(), [true, false, false, false, false, false])
+      assert.deepEqual(edgeF16.isinf().toArray(), [false, true, true, false, false, false])
+      assert.deepEqual(edgeF16.isfinite().toArray(), [false, false, false, true, true, true])
+
+      const ints = array([-5, 0, 7], { dtype: 'int32' })
+      assert.deepEqual(isnan(ints).toArray(), [false, false, false])
+      assert.deepEqual(isinf(ints).toArray(), [false, false, false])
+      assert.deepEqual(isfinite(ints).toArray(), [true, true, true])
+    })
 
     // 5. logsumexp: large values [1000, 1001, 1002] AND all--Infinity masked row in float32 & float16
     const expectedLarge = 1002 + Math.log(Math.exp(-2) + Math.exp(-1) + 1)
-    using largeF32 = array([1000, 1001, 1002], { dtype: 'float32' })
-    assertAllClose([logsumexp(largeF32).item()], [expectedLarge], 1e-4)
+    tidy(() => {
+      const largeF32 = array([1000, 1001, 1002], { dtype: 'float32' })
+      assertAllClose([logsumexp(largeF32).item()], [expectedLarge], 1e-4)
 
-    using largeF16 = array([1000, 1001, 1002], { dtype: 'float16' })
-    const lse16Val = logsumexp(largeF16).item()
-    assert.equal(Number.isFinite(lse16Val), true, 'float16 logsumexp([1000, 1001, 1002]) must not overflow')
-    assert.ok(Math.abs(lse16Val - expectedLarge) < 1.0)
+      const largeF16 = array([1000, 1001, 1002], { dtype: 'float16' })
+      const lse16Val = logsumexp(largeF16).item()
+      assert.equal(Number.isFinite(lse16Val), true, 'float16 logsumexp([1000, 1001, 1002]) must not overflow')
+      assert.ok(Math.abs(lse16Val - expectedLarge) < 1.0)
+    })
 
     using maskedRowsF32 = array([
       [-Infinity, -Infinity, -Infinity],

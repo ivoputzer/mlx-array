@@ -115,7 +115,11 @@ static napi_value Export_MemorySnapshot(napi_env env, napi_callback_info info) {
 static napi_value Export_ResetPeakMemory(napi_env env, napi_callback_info info) {
   (void)info;
   if (!EnsureMetalReady(env)) return NULL;
-  if (!CheckMLXStatus(env, mlx_reset_peak_memory(), "MLX_ERR_EVAL_FAILED")) return NULL;
+
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_reset_peak_memory();
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
 
   napi_value undef;
   napi_get_undefined(env, &undef);
@@ -125,7 +129,24 @@ static napi_value Export_ResetPeakMemory(napi_env env, napi_callback_info info) 
 static napi_value Export_ClearCache(napi_env env, napi_callback_info info) {
   (void)info;
   if (!EnsureMetalReady(env)) return NULL;
-  if (!CheckMLXStatus(env, mlx_clear_cache(), "MLX_ERR_EVAL_FAILED")) return NULL;
+
+  // Synchronize shared GPU & CPU streams before purging the allocator cache so
+  // in-flight MTLCommandBuffers and their libdispatch addCompletedHandler blocks
+  // release retained intermediate array::Data buffers deterministically.
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = 0;
+  if (g_gpu_stream.ctx != NULL) {
+    status = mlx_synchronize(g_gpu_stream);
+  }
+  if (status == 0 && !tls_has_error && g_cpu_stream.ctx != NULL) {
+    status = mlx_synchronize(g_cpu_stream);
+  }
+  if (status == 0 && !tls_has_error) {
+    status = mlx_clear_cache();
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
 
   napi_value undef;
   napi_get_undefined(env, &undef);
@@ -138,8 +159,13 @@ static napi_value Export_SetCacheLimit(napi_env env, napi_callback_info info) {
   if (!EnsureMetalReady(env)) return NULL;
 
   size_t prev = 0;
-  if (!CheckMLXStatus(env, mlx_set_cache_limit(&prev, limit), "MLX_ERR_EVAL_FAILED")) return NULL;
-  g_cache_limit = limit;
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_set_cache_limit(&prev, limit);
+  if (status == 0 && !tls_has_error) {
+    g_cache_limit = limit;
+  }
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
 
   napi_value res;
   napi_create_double(env, (double)prev, &res);
@@ -152,7 +178,10 @@ static napi_value Export_SetMemoryLimit(napi_env env, napi_callback_info info) {
   if (!EnsureMetalReady(env)) return NULL;
 
   size_t prev = 0;
-  if (!CheckMLXStatus(env, mlx_set_memory_limit(&prev, limit), "MLX_ERR_EVAL_FAILED")) return NULL;
+  pthread_mutex_lock(&g_eval_mutex);
+  int status = mlx_set_memory_limit(&prev, limit);
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
 
   napi_value res;
   napi_create_double(env, (double)prev, &res);
