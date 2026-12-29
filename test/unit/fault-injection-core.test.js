@@ -466,7 +466,8 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
     assert.throws(() => scalar(1.5, 'int64'), err => err.code === ERR_CODES.INVALID_ARG)
     assert.throws(() => scalar('bad'), err => err.code === ERR_CODES.INVALID_ARG)
 
-    // array(primitiveScalar, explicitShape, options)
+    // array(primitiveScalar, explicitShape, options) & array(primitiveScalar, optionsWithoutShape)
+    array(5, { dtype: 'int32' }).dispose()
     array(5, [1, 1]).dispose()
     array(true, [1]).dispose()
     array(9n, [1]).dispose()

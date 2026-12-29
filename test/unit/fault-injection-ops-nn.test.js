@@ -304,6 +304,7 @@ describe('v0.6 fault injection & edge cases: lib/ops.js & lib/nn.js prototype me
     fault('broadcastTo', () => broadcastTo(sq, [2, 2]), ERR_CODES.SHAPE_MISMATCH)
     fault('contiguous', () => contiguous(a), ERR_CODES.EVAL_FAILED)
     fault('slice', () => slice(a, [0, 0], [1, 1]), ERR_CODES.OUT_OF_BOUNDS)
+    fault('concat', () => concat([a, a], { axis: null }), ERR_CODES.SHAPE_MISMATCH)
     fault('concat', () => concat([a, a], null), ERR_CODES.SHAPE_MISMATCH)
     fault('concat', () => concat([a, a], 0), ERR_CODES.SHAPE_MISMATCH)
     fault('stack', () => stack([a, a], 0), ERR_CODES.SHAPE_MISMATCH)
