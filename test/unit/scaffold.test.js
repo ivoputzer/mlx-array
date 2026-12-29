@@ -45,6 +45,9 @@ describe('package scaffold invariants', () => {
   it('defines macOS CI workflow gating edge binary uploads to main branch pushes', async () => {
     const ciYaml = await readFile(new URL('../../.github/workflows/cd.yml', import.meta.url), 'utf8')
     assert.match(ciYaml, /runs-on:\s*macos-latest/)
+    assert.match(ciYaml, /node-version:\s*'24'/)
+    assert.match(ciYaml, /npm run test:examples/)
+    assert.match(ciYaml, /npm run fuzz/)
     assert.match(ciYaml, /if:\s*github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/)
     assert.match(ciYaml, /gh release upload edge \.\/mlx\.node \.\/default\.metallib --clobber/)
   })
