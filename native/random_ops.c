@@ -1,12 +1,5 @@
 #include "bridge.h"
 
-static inline void SafeFreeArray(mlx_array *arr) {
-  if (arr != NULL && arr->ctx != NULL) {
-    mlx_array_free(*arr);
-    arr->ctx = NULL;
-  }
-}
-
 static bool IsFloatRandomDtype(mlx_dtype dtype) {
   return dtype == MLX_FLOAT16 || dtype == MLX_BFLOAT16 || dtype == MLX_FLOAT32;
 }
@@ -102,19 +95,6 @@ static bool ExtractOptionalPRNGKey(napi_env env, napi_value val, mlx_array *out_
     return true;
   }
   return ExtractRequiredPRNGKey(env, val, out_key);
-}
-
-static bool ExtractOptionalMLXArray(napi_env env, napi_value val, mlx_array *out_arr) {
-  napi_valuetype type;
-  if (napi_typeof(env, val, &type) != napi_ok) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Invalid optional tensor argument");
-    return false;
-  }
-  if (type == napi_null || type == napi_undefined) {
-    *out_arr = mlx_array_new();
-    return true;
-  }
-  return ExtractMLXArray(env, val, out_arr);
 }
 
 // ============================================================================
@@ -762,22 +742,7 @@ static napi_value Export_RandomTopPFilter(napi_env env, napi_callback_info info)
     SafeFreeArray(&sorted_indices);
     return NULL;
   }
-
-  napi_value logits_ext = WrapMLXArray(env, filtered_logits);
-  if (logits_ext == NULL) {
-    SafeFreeArray(&sorted_indices);
-    return NULL;
-  }
-  napi_value indices_ext = WrapMLXArray(env, sorted_indices);
-  if (indices_ext == NULL) {
-    return NULL;
-  }
-
-  napi_value res;
-  napi_create_object(env, &res);
-  napi_set_named_property(env, res, "sortedLogits", logits_ext);
-  napi_set_named_property(env, res, "sortedIndices", indices_ext);
-  return res;
+  return WrapArrayPairObject(env, filtered_logits, "sortedLogits", sorted_indices, "sortedIndices");
 }
 
 static napi_value Export_RandomTakeSortedTokens(napi_env env, napi_callback_info info) {

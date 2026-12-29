@@ -5,81 +5,11 @@
 // ============================================================================
 
 static napi_value Export_Sort(napi_env env, napi_callback_info info) {
-  napi_value args[2];
-  if (!GetArgs(env, info, 2, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  napi_valuetype ax_type;
-  if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect sort axis argument");
-  }
-
-  mlx_array out = mlx_array_new();
-  int status = 0;
-
-  if (ax_type == napi_null || ax_type == napi_undefined) {
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = mlx_sort(&out, a, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  } else {
-    int32_t axis = 0;
-    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "sort axis must be an integer or null");
-    }
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = mlx_sort_axis(&out, a, (int)axis, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  }
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
-    if (out.ctx != NULL) mlx_array_free(out);
-    return NULL;
-  }
-  return WrapMLXArray(env, out);
+  return DispatchOptionalAxisOp(env, info, mlx_sort, mlx_sort_axis, "MLX_ERR_OUT_OF_BOUNDS");
 }
 
 static napi_value Export_Argsort(napi_env env, napi_callback_info info) {
-  napi_value args[2];
-  if (!GetArgs(env, info, 2, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  napi_valuetype ax_type;
-  if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect argsort axis argument");
-  }
-
-  mlx_array out = mlx_array_new();
-  int status = 0;
-
-  if (ax_type == napi_null || ax_type == napi_undefined) {
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = mlx_argsort(&out, a, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  } else {
-    int32_t axis = 0;
-    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "argsort axis must be an integer or null");
-    }
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = mlx_argsort_axis(&out, a, (int)axis, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  }
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
-    if (out.ctx != NULL) mlx_array_free(out);
-    return NULL;
-  }
-  return WrapMLXArray(env, out);
+  return DispatchOptionalAxisOp(env, info, mlx_argsort, mlx_argsort_axis, "MLX_ERR_OUT_OF_BOUNDS");
 }
 
 static napi_value Export_Argpartition(napi_env env, napi_callback_info info) {
@@ -248,11 +178,34 @@ static napi_value Export_PutAlongAxis(napi_env env, napi_callback_info info) {
   return WrapMLXArray(env, out);
 }
 
-static napi_value Export_Cumsum(napi_env env, napi_callback_info info) {
+typedef int (*MLXCumFlatFn)(
+  mlx_array *res,
+  const mlx_array a,
+  bool reverse,
+  bool inclusive,
+  mlx_optional_dtype dtype,
+  const mlx_stream s
+);
+typedef int (*MLXCumAxisFn)(
+  mlx_array *res,
+  const mlx_array a,
+  int axis,
+  bool reverse,
+  bool inclusive,
+  mlx_optional_dtype dtype,
+  const mlx_stream s
+);
+
+static napi_value DispatchCumulativeOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXCumFlatFn flat_fn,
+  MLXCumAxisFn axis_fn
+) {
   size_t argc = 5;
   napi_value args[5];
   if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 4) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to cumsum");
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to cumulative op");
   }
   if (!EnsureMetalReady(env)) return NULL;
 
@@ -261,14 +214,14 @@ static napi_value Export_Cumsum(napi_env env, napi_callback_info info) {
 
   napi_valuetype ax_type;
   if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect cumsum axis argument");
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect cumulative axis argument");
   }
 
   bool reverse = false;
   bool inclusive = true;
   if (napi_get_value_bool(env, args[2], &reverse) != napi_ok ||
       napi_get_value_bool(env, args[3], &inclusive) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "cumsum reverse and inclusive must be booleans");
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "cumulative reverse and inclusive must be booleans");
   }
 
   mlx_optional_dtype opt_dtype = { MLX_FLOAT32, false };
@@ -288,84 +241,32 @@ static napi_value Export_Cumsum(napi_env env, napi_callback_info info) {
   if (ax_type == napi_null || ax_type == napi_undefined) {
     pthread_mutex_lock(&g_eval_mutex);
     ResetMLXError();
-    status = mlx_cumsum(&out, a, reverse, inclusive, opt_dtype, g_gpu_stream);
+    status = flat_fn(&out, a, reverse, inclusive, opt_dtype, g_gpu_stream);
     pthread_mutex_unlock(&g_eval_mutex);
   } else {
     int32_t axis = 0;
     if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "cumsum axis must be an integer or null");
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "cumulative axis must be an integer or null");
     }
     pthread_mutex_lock(&g_eval_mutex);
     ResetMLXError();
-    status = mlx_cumsum_axis(&out, a, (int)axis, reverse, inclusive, opt_dtype, g_gpu_stream);
+    status = axis_fn(&out, a, (int)axis, reverse, inclusive, opt_dtype, g_gpu_stream);
     pthread_mutex_unlock(&g_eval_mutex);
   }
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
+static napi_value Export_Cumsum(napi_env env, napi_callback_info info) {
+  return DispatchCumulativeOp(env, info, mlx_cumsum, mlx_cumsum_axis);
+}
+
 static napi_value Export_Cumprod(napi_env env, napi_callback_info info) {
-  size_t argc = 5;
-  napi_value args[5];
-  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 4) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to cumprod");
-  }
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  napi_valuetype ax_type;
-  if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect cumprod axis argument");
-  }
-
-  bool reverse = false;
-  bool inclusive = true;
-  if (napi_get_value_bool(env, args[2], &reverse) != napi_ok ||
-      napi_get_value_bool(env, args[3], &inclusive) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "cumprod reverse and inclusive must be booleans");
-  }
-
-  mlx_optional_dtype opt_dtype = { MLX_FLOAT32, false };
-  if (argc >= 5) {
-    napi_valuetype dt_type;
-    if (napi_typeof(env, args[4], &dt_type) == napi_ok &&
-        dt_type != napi_null &&
-        dt_type != napi_undefined) {
-      if (!ExtractDtypeArg(env, args[4], &opt_dtype.value)) return NULL;
-      opt_dtype.has_value = true;
-    }
-  }
-
-  mlx_array out = mlx_array_new();
-  int status = 0;
-
-  if (ax_type == napi_null || ax_type == napi_undefined) {
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = mlx_cumprod(&out, a, reverse, inclusive, opt_dtype, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  } else {
-    int32_t axis = 0;
-    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "cumprod axis must be an integer or null");
-    }
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = mlx_cumprod_axis(&out, a, (int)axis, reverse, inclusive, opt_dtype, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  }
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
-    if (out.ctx != NULL) mlx_array_free(out);
-    return NULL;
-  }
-  return WrapMLXArray(env, out);
+  return DispatchCumulativeOp(env, info, mlx_cumprod, mlx_cumprod_axis);
 }
 
 static napi_value Export_Einsum(napi_env env, napi_callback_info info) {
@@ -624,8 +525,7 @@ static napi_value Export_Pad(napi_env env, napi_callback_info info) {
 
 static napi_value Export_LinalgQr(napi_env env, napi_callback_info info) {
   napi_value args[1];
-  if (!GetArgs(env, info, 1, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 1, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
   if (!ExtractMLXArray(env, args[0], &a)) return NULL;
@@ -639,28 +539,11 @@ static napi_value Export_LinalgQr(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (q.ctx != NULL) mlx_array_free(q);
-    if (r.ctx != NULL) mlx_array_free(r);
+    SafeFreeArray(&q);
+    SafeFreeArray(&r);
     return NULL;
   }
-
-  napi_value q_ext = WrapMLXArray(env, q);
-  if (q_ext == NULL) {
-    if (r.ctx != NULL) mlx_array_free(r);
-    return NULL;
-  }
-  napi_value r_ext = WrapMLXArray(env, r);
-  if (r_ext == NULL) {
-    return NULL;
-  }
-
-  napi_value obj;
-  if (napi_create_object(env, &obj) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to create QR result object");
-  }
-  napi_set_named_property(env, obj, "q", q_ext);
-  napi_set_named_property(env, obj, "r", r_ext);
-  return obj;
+  return WrapArrayPairObject(env, q, "q", r, "r");
 }
 
 static napi_value Export_LinalgSvd(napi_env env, napi_callback_info info) {
@@ -743,30 +626,12 @@ static napi_value Export_LinalgSvd(napi_env env, napi_callback_info info) {
 }
 
 static napi_value Export_LinalgInv(napi_env env, napi_callback_info info) {
-  napi_value args[1];
-  if (!GetArgs(env, info, 1, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  mlx_array out = mlx_array_new();
-  pthread_mutex_lock(&g_eval_mutex);
-  ResetMLXError();
-  int status = mlx_linalg_inv(&out, a, g_cpu_stream);
-  pthread_mutex_unlock(&g_eval_mutex);
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out.ctx != NULL) mlx_array_free(out);
-    return NULL;
-  }
-  return WrapMLXArray(env, out);
+  return DispatchUnaryArrayOp(env, info, mlx_linalg_inv, g_cpu_stream, "MLX_ERR_EVAL_FAILED");
 }
 
 static napi_value Export_LinalgCholesky(napi_env env, napi_callback_info info) {
   napi_value args[2];
-  if (!GetArgs(env, info, 2, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
   if (!ExtractMLXArray(env, args[0], &a)) return NULL;
@@ -783,32 +648,14 @@ static napi_value Export_LinalgCholesky(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
 static napi_value Export_LinalgSolve(napi_env env, napi_callback_info info) {
-  napi_value args[2];
-  if (!GetArgs(env, info, 2, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a, b;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-  if (!ExtractMLXArray(env, args[1], &b)) return NULL;
-
-  mlx_array out = mlx_array_new();
-  pthread_mutex_lock(&g_eval_mutex);
-  ResetMLXError();
-  int status = mlx_linalg_solve(&out, a, b, g_cpu_stream);
-  pthread_mutex_unlock(&g_eval_mutex);
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out.ctx != NULL) mlx_array_free(out);
-    return NULL;
-  }
-  return WrapMLXArray(env, out);
+  return DispatchBinaryArrayOp(env, info, mlx_linalg_solve, g_cpu_stream, "MLX_ERR_EVAL_FAILED");
 }
 
 static napi_value Export_LinalgCross(napi_env env, napi_callback_info info) {

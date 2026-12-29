@@ -66,16 +66,76 @@ static inline void ResetMLXError(void) {
   tls_mlx_error[0] = '\0';
 }
 
+static inline void SafeFreeArray(mlx_array *arr) {
+  if (arr != NULL && arr->ctx != NULL) {
+    mlx_array_free(*arr);
+    arr->ctx = NULL;
+  }
+}
+
+typedef int (*MLXUnaryArrayOpFn)(mlx_array *res, const mlx_array a, const mlx_stream s);
+typedef int (*MLXBinaryArrayOpFn)(mlx_array *res, const mlx_array a, const mlx_array b, const mlx_stream s);
+typedef int (*MLXAxisUnaryOpFn)(mlx_array *res, const mlx_array a, int axis, const mlx_stream s);
+typedef int (*MLXAllAxesOpFn)(mlx_array *res, const mlx_array a, const mlx_stream s);
+typedef int (*MLXExplicitAxesOpFn)(mlx_array *res, const mlx_array a, const int *axes, size_t axes_num, const mlx_stream s);
+typedef int (*MLXAllFlagOpFn)(mlx_array *res, const mlx_array a, bool flag, const mlx_stream s);
+typedef int (*MLXAxesFlagOpFn)(mlx_array *res, const mlx_array a, const int *axes, size_t axes_num, bool flag, const mlx_stream s);
+
 napi_value ThrowMLXError(napi_env env, const char *code, const char *msg);
 bool CheckMLXStatus(napi_env env, int status, const char *fallback_code);
 void EnsureEvalMutexReady(void);
 bool EnsureMetalReady(napi_env env);
 
 bool DestroyArrayResource(napi_env env, ArrayResource *res);
+bool ExtractTypedExternal(
+  napi_env env,
+  napi_value val,
+  uint32_t expected_magic,
+  const char *err_msg,
+  void **out_ptr
+);
 napi_value WrapMLXArray(napi_env env, mlx_array arr);
+napi_value WrapArrayPairObject(napi_env env, mlx_array a, const char *key_a, mlx_array b, const char *key_b);
 bool ExtractMLXArray(napi_env env, napi_value val, mlx_array *out);
+bool ExtractOptionalMLXArray(napi_env env, napi_value val, mlx_array *out);
 napi_value WrapVectorArrayToJS(napi_env env, mlx_vector_array vec);
 bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array *out_vec, uint32_t *out_len);
+
+napi_value DispatchUnaryArrayOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXUnaryArrayOpFn fn,
+  mlx_stream stream,
+  const char *err_code
+);
+napi_value DispatchBinaryArrayOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXBinaryArrayOpFn fn,
+  mlx_stream stream,
+  const char *err_code
+);
+napi_value DispatchOptionalAxisOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXUnaryArrayOpFn flat_fn,
+  MLXAxisUnaryOpFn axis_fn,
+  const char *err_code
+);
+napi_value DispatchOptionalAxesOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXAllAxesOpFn all_fn,
+  MLXExplicitAxesOpFn axes_fn,
+  const char *err_code
+);
+napi_value DispatchAxesFlagOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXAllFlagOpFn all_fn,
+  MLXAxesFlagOpFn axes_fn,
+  const char *err_code
+);
 
 bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args);
 bool IsSupportedMLXArrayDtype(mlx_dtype dt);

@@ -2,6 +2,7 @@ import { describe, it, mock, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import driver from '../../driver.js'
 import { DTYPE_TO_CODE } from '../../lib/dtype.js'
+import { installCoreDriverMocks } from './_helpers.js'
 import {
   ERR_CODES,
   MLXArray,
@@ -49,41 +50,7 @@ import {
 } from '../../index.js'
 
 function installAdvancedDriverMocks () {
-  const freed = new Set()
-  let nextId = 1
-  const makeHandle = (shape = [4, 4], dtypeCode = DTYPE_TO_CODE.float32) => ({
-    id: nextId++,
-    shape,
-    dtypeCode
-  })
-
-  mock.method(driver, 'freeArray', h => {
-    if (freed.has(h)) return false
-    freed.add(h)
-    return true
-  })
-  mock.method(driver, 'cloneArrayRef', h => makeHandle(h.shape, h.dtypeCode))
-  mock.method(driver, 'arrayShape', h => [...h.shape])
-  mock.method(driver, 'arrayDtype', h => h.dtypeCode)
-  mock.method(driver, 'arraySize', h => h.shape.reduce((a, b) => a * b, 1))
-  mock.method(driver, 'astype', (h, code) => makeHandle(h.shape, code))
-  mock.method(driver, 'fromTypedArray', (_v, shapeInt32, _sc, targetCode) =>
-    makeHandle(Array.from(shapeInt32), targetCode)
-  )
-  mock.method(driver, 'fromScalarBool', (_v, code) => makeHandle([], code))
-  mock.method(driver, 'fromScalarInt', (_v, code) => makeHandle([], code))
-  mock.method(driver, 'fromScalarFloat', (_v, code) => makeHandle([], code))
-
-  for (const key of ['add', 'sub', 'mul']) {
-    mock.method(driver, key, (a, b) => makeHandle(a.shape.length >= b.shape.length ? a.shape : b.shape, a.dtypeCode))
-  }
-  mock.method(driver, 'cos', h => makeHandle(h.shape))
-  mock.method(driver, 'ones', (shapeInt32, code) => makeHandle(Array.from(shapeInt32), code))
-  mock.method(driver, 'arange', (_s, stop, _st, code) => makeHandle([stop], code))
-  mock.method(driver, 'reshape', (_h, shapeInt32) => makeHandle(Array.from(shapeInt32)))
-  mock.method(driver, 'transpose', (h, axes) => makeHandle(axes.map(i => h.shape[i]), h.dtypeCode))
-  mock.method(driver, 'broadcastTo', (_h, shapeInt32) => makeHandle(Array.from(shapeInt32)))
-  mock.method(driver, 'contiguous', h => makeHandle(h.shape, h.dtypeCode))
+  const { freed, makeHandle, allocId } = installCoreDriverMocks([4, 4])
 
   // FFT & STFT
   mock.method(driver, 'rfft', () => ({ real: makeHandle([3]), imag: makeHandle([3]) }))
@@ -135,14 +102,14 @@ function installAdvancedDriverMocks () {
     const outs = cb(primals.map(p => makeHandle(p.shape, p.dtypeCode)))
     return { outputs: outs, jvps: outs.map(o => makeHandle(o.shape, o.dtypeCode)) }
   })
-  mock.method(driver, 'valueAndGradNew', cb => ({ cb, vagId: nextId++ }))
+  mock.method(driver, 'valueAndGradNew', cb => ({ cb, vagId: allocId() }))
   mock.method(driver, 'valueAndGradApply', (vag, inputs) => {
     const vals = vag.cb(inputs.map(p => makeHandle(p.shape, p.dtypeCode)))
     return { values: vals, grads: inputs.map(p => makeHandle(p.shape, p.dtypeCode)) }
   })
   mock.method(driver, 'freeValueAndGrad', () => true)
-  mock.method(driver, 'checkpointNew', cb => ({ cb, ckptId: nextId++ }))
-  mock.method(driver, 'compileNew', cb => ({ cb, compId: nextId++ }))
+  mock.method(driver, 'checkpointNew', cb => ({ cb, ckptId: allocId() }))
+  mock.method(driver, 'compileNew', cb => ({ cb, compId: allocId() }))
   mock.method(driver, 'closureApply', (c, inputs) =>
     c.cb(inputs.map(p => makeHandle(p.shape, p.dtypeCode)))
   )
@@ -180,6 +147,9 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
     assert.throws(() => rfft(x1), err => err.code === ERR_CODES.INVALID_RESOURCE)
     mBadRfft.mock.restore()
     assert.equal(freed.size, fBefore + 1)
+    const x2d = new MLXArray(makeHandle([2, 2]))
+    assert.throws(() => irfft(x1, x2d), err => err.code === ERR_CODES.SHAPE_MISMATCH)
+    x2d.dispose()
     x1.dispose()
 
     tidy(() => {

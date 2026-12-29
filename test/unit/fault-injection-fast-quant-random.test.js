@@ -2,6 +2,7 @@ import { describe, it, mock, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import driver from '../../driver.js'
 import { DTYPE_TO_CODE } from '../../lib/dtype.js'
+import { installCoreDriverMocks } from './_helpers.js'
 import {
   ERR_CODES,
   MLXArray,
@@ -33,39 +34,8 @@ import {
 } from '../../index.js'
 
 function installFastQuantRandomMocks () {
-  const freed = new Set()
-  let nextId = 1
-  const makeHandle = (shape = [2, 4], dtypeCode = DTYPE_TO_CODE.float32) => ({
-    id: nextId++,
-    shape,
-    dtypeCode
-  })
+  const { freed, makeHandle, allocId } = installCoreDriverMocks([2, 4])
 
-  mock.method(driver, 'freeArray', h => {
-    if (freed.has(h)) return false
-    freed.add(h)
-    return true
-  })
-  mock.method(driver, 'arrayShape', h => [...h.shape])
-  mock.method(driver, 'arrayDtype', h => h.dtypeCode)
-  mock.method(driver, 'arraySize', h => h.shape.reduce((a, b) => a * b, 1))
-  mock.method(driver, 'astype', (h, code) => makeHandle(h.shape, code))
-  mock.method(driver, 'fromTypedArray', (_v, shapeInt32, _sc, targetCode) =>
-    makeHandle(Array.from(shapeInt32), targetCode)
-  )
-  mock.method(driver, 'fromScalarBool', (_v, code) => makeHandle([], code))
-  mock.method(driver, 'fromScalarInt', (_v, code) => makeHandle([], code))
-  mock.method(driver, 'fromScalarFloat', (_v, code) => makeHandle([], code))
-
-  for (const key of ['add', 'mul', 'div', 'maximum', 'less', 'greaterEqual']) {
-    mock.method(driver, key, (a, b) => makeHandle(a.shape.length >= b.shape.length ? a.shape : b.shape, a.dtypeCode))
-  }
-  for (const key of ['square', 'sigmoid', 'tanh', 'erf', 'contiguous']) {
-    mock.method(driver, key, h => makeHandle(h.shape, h.dtypeCode))
-  }
-  mock.method(driver, 'where', (_c, _x, y) => makeHandle(y.shape, y.dtypeCode))
-  mock.method(driver, 'reshape', (_h, shapeInt32) => makeHandle(Array.from(shapeInt32)))
-  mock.method(driver, 'transpose', (h, axes) => makeHandle(axes.map(i => h.shape[i]), h.dtypeCode))
   mock.method(driver, 'softmax', h => makeHandle(h.shape))
   mock.method(driver, 'max', h => makeHandle(h.shape))
   mock.method(driver, 'argmax', h => makeHandle(h.shape.slice(0, -1), DTYPE_TO_CODE.uint32))
@@ -77,7 +47,7 @@ function installFastQuantRandomMocks () {
   mock.method(driver, 'fastLayerNorm', h => makeHandle(h.shape))
   mock.method(driver, 'fastRope', h => makeHandle(h.shape))
   mock.method(driver, 'fastScaledDotProductAttention', q => makeHandle(q.shape))
-  mock.method(driver, 'fastMetalKernelNew', () => ({ kernelId: nextId++ }))
+  mock.method(driver, 'fastMetalKernelNew', () => ({ kernelId: allocId() }))
   mock.method(driver, 'freeMetalKernel', () => true)
   mock.method(driver, 'fastMetalKernelApply', (_k, _in, outShapes, outDtypes) =>
     outShapes.map((s, i) => makeHandle(Array.from(s), outDtypes[i]))

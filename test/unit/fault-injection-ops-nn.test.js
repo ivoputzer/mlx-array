@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import driver from '../../driver.js'
 import { DTYPE_TO_CODE } from '../../lib/dtype.js'
 import { normalizeAxes, normalizeAxis } from '../../lib/ops.js'
+import { installCoreDriverMocks } from './_helpers.js'
 import {
   ERR_CODES,
   MLXArray,
@@ -51,32 +52,9 @@ import {
 } from '../../index.js'
 
 function installOpsAndNnMocks () {
-  const freed = new Set()
-  let nextId = 1
-  const makeHandle = (shape = [2, 2], dtypeCode = DTYPE_TO_CODE.float32) => ({
-    id: nextId++,
-    shape,
-    dtypeCode
-  })
-
-  mock.method(driver, 'freeArray', h => {
-    if (freed.has(h)) return false
-    freed.add(h)
-    return true
-  })
-  mock.method(driver, 'arrayShape', h => [...h.shape])
-  mock.method(driver, 'arrayDtype', h => h.dtypeCode)
-  mock.method(driver, 'arraySize', h => h.shape.reduce((a, b) => a * b, 1))
-  mock.method(driver, 'astype', (h, code) => makeHandle(h.shape, code))
-  mock.method(driver, 'fromTypedArray', (_v, shapeInt32, _sc, targetCode) =>
-    makeHandle(Array.from(shapeInt32), targetCode)
-  )
-  mock.method(driver, 'fromScalarBool', (_v, code) => makeHandle([], code))
-  mock.method(driver, 'fromScalarInt', (_v, code) => makeHandle([], code))
-  mock.method(driver, 'fromScalarFloat', (_v, code) => makeHandle([], code))
+  const { freed, makeHandle } = installCoreDriverMocks([2, 2])
 
   // Shape & view ops
-  mock.method(driver, 'reshape', (_r, shapeInt32) => makeHandle(Array.from(shapeInt32)))
   mock.method(driver, 'flatten', h => makeHandle([h.shape.reduce((a, b) => a * b, 1)]))
   mock.method(driver, 'squeeze', () => makeHandle([2]))
   mock.method(driver, 'expandDims', (h, axes) => {
@@ -84,12 +62,6 @@ function installOpsAndNnMocks () {
     for (const ax of axes) out.splice(ax, 0, 1)
     return makeHandle(out)
   })
-  mock.method(driver, 'transpose', (h, axes) => {
-    const perm = axes ? Array.from(axes) : h.shape.map((_, i) => h.shape.length - 1 - i)
-    return makeHandle(perm.map(i => h.shape[i]))
-  })
-  mock.method(driver, 'broadcastTo', (_h, shapeInt32) => makeHandle(Array.from(shapeInt32)))
-  mock.method(driver, 'contiguous', h => makeHandle(h.shape, h.dtypeCode))
   mock.method(driver, 'slice', (_h, start, stop) =>
     makeHandle(Array.from(start, (s, i) => Math.max(1, Math.abs(stop[i] - s))))
   )
@@ -99,21 +71,6 @@ function installOpsAndNnMocks () {
   mock.method(driver, 'splitEqual', (h, n) => Array.from({ length: n }, () => makeHandle(h.shape)))
   mock.method(driver, 'splitSections', (h, idx) => Array.from({ length: idx.length + 1 }, () => makeHandle(h.shape)))
 
-  // Unary / Binary / Ternary / Reductions
-  for (const key of [
-    'add', 'sub', 'mul', 'div', 'pow', 'minimum', 'maximum',
-    'equal', 'notEqual', 'less', 'lessEqual', 'greater', 'greaterEqual', 'atan2'
-  ]) {
-    mock.method(driver, key, (a, b) => makeHandle(a.shape.length >= b.shape.length ? a.shape : b.shape, a.dtypeCode))
-  }
-  for (const key of [
-    'neg', 'abs', 'sqrt', 'rsqrt', 'square', 'exp', 'log', 'log1p', 'expm1',
-    'sin', 'cos', 'floor', 'ceil', 'sign', 'isnan', 'isinf', 'isfinite', 'round'
-  ]) {
-    mock.method(driver, key, h => makeHandle(h.shape, h.dtypeCode))
-  }
-  mock.method(driver, 'where', (_c, x, y) => makeHandle(x.shape.length ? x.shape : y.shape))
-  mock.method(driver, 'clip', h => makeHandle(h.shape))
   for (const key of ['sum', 'mean', 'min', 'max', 'logsumexp', 'variance', 'std', 'norm']) {
     mock.method(driver, key, (h, ...rest) => {
       const keepDims = Boolean(rest[rest.length - 1] === true || (key === 'variance' || key === 'std' ? rest[1] : false))

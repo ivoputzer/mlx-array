@@ -14,6 +14,7 @@ import {
 } from '../../lib/dtype.js'
 import { wrapNativeError } from '../../lib/errors.js'
 import { resolveFilePath } from '../../lib/io.js'
+import { installCoreDriverMocks } from './_helpers.js'
 import {
   MLXError,
   ERR_CODES,
@@ -52,45 +53,7 @@ import {
 } from '../../index.js'
 
 function installBaseDriverMocks () {
-  const freed = new Set()
-  let nextId = 1
-  const makeHandle = (shape = [2], dtypeCode = DTYPE_TO_CODE.float32, data = null) => ({
-    id: nextId++,
-    shape,
-    dtypeCode,
-    data
-  })
-
-  mock.method(driver, 'freeArray', h => {
-    if (freed.has(h)) return false
-    freed.add(h)
-    return true
-  })
-  mock.method(driver, 'arrayShape', h => [...h.shape])
-  mock.method(driver, 'arrayDtype', h => h.dtypeCode)
-  mock.method(driver, 'arraySize', h => h.shape.reduce((a, b) => a * b, 1))
-  mock.method(driver, 'arrayItemsize', () => 4)
-  mock.method(driver, 'arrayNbytes', h => h.shape.reduce((a, b) => a * b, 1) * 4)
-  mock.method(driver, 'astype', (h, code) => makeHandle(h.shape, code, h.data))
-  mock.method(driver, 'fromTypedArray', (view, shapeInt32, _srcCode, targetCode) =>
-    makeHandle(Array.from(shapeInt32), targetCode, view)
-  )
-  mock.method(driver, 'fromScalarBool', (v, code) => makeHandle([], code, Uint8Array.of(v ? 1 : 0)))
-  mock.method(driver, 'fromScalarInt', (v, code) => makeHandle([], code, Int32Array.of(v)))
-  mock.method(driver, 'fromScalarFloat', (v, code) => makeHandle([], code, Float32Array.of(v)))
-  mock.method(driver, 'zeros', (shapeInt32, code) => makeHandle(Array.from(shapeInt32), code))
-  mock.method(driver, 'ones', (shapeInt32, code) => makeHandle(Array.from(shapeInt32), code))
-  mock.method(driver, 'full', (shapeInt32, _valRef, code) => makeHandle(Array.from(shapeInt32), code))
-  mock.method(driver, 'arange', (_start, _stop, _step, code) => makeHandle([3], code))
-  mock.method(driver, 'linspace', (_start, _stop, num, code) => makeHandle([num], code))
-  mock.method(driver, 'eye', (n, m, _k, code) => makeHandle([n, m], code))
-  mock.method(driver, 'allocateAlignedBuffer', len => ({ buffer: new ArrayBuffer(len), isPageAligned: true }))
-  mock.method(driver, 'fromBufferZeroCopy', (_view, shapeInt32, code) => ({
-    handle: makeHandle(Array.from(shapeInt32), code),
-    isZeroCopy: true
-  }))
-
-  return { freed, makeHandle }
+  return installCoreDriverMocks([2])
 }
 
 describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory, dtype, array, eval, io & create', () => {
