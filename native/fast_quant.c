@@ -1,20 +1,6 @@
 #include "bridge.h"
 
-typedef int (*MLXUnaryOpFn)(mlx_array *res, const mlx_array a, const mlx_stream s);
 typedef int (*MLXTriOpFn)(mlx_array *res, const mlx_array x, int k, const mlx_stream s);
-
-static bool ExtractOptionalMLXArray(napi_env env, napi_value val, mlx_array *out) {
-  napi_valuetype t;
-  if (napi_typeof(env, val, &t) != napi_ok) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect argument type");
-    return false;
-  }
-  if (t == napi_null || t == napi_undefined) {
-    *out = mlx_array_new();
-    return true;
-  }
-  return ExtractMLXArray(env, val, out);
-}
 
 static bool ExtractFiniteFloatArg(
   napi_env env,
@@ -72,30 +58,9 @@ static bool ExtractSafeModeString(
   return ExtractUTF8FixedNoNul(env, val, true, default_str, false, buf, buf_size, err_msg);
 }
 
-static napi_value RunUnaryFastOp(napi_env env, napi_callback_info info, MLXUnaryOpFn fn) {
-  napi_value args[1];
-  if (!GetArgs(env, info, 1, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  mlx_array out = mlx_array_new();
-  pthread_mutex_lock(&g_eval_mutex);
-  int status = fn(&out, a, g_gpu_stream);
-  pthread_mutex_unlock(&g_eval_mutex);
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out.ctx != NULL) mlx_array_free(out);
-    return NULL;
-  }
-  return WrapMLXArray(env, out);
-}
-
 static napi_value RunTriOp(napi_env env, napi_callback_info info, MLXTriOpFn fn) {
   napi_value args[2];
-  if (!GetArgs(env, info, 2, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array x;
   if (!ExtractMLXArray(env, args[0], &x)) return NULL;
@@ -111,22 +76,22 @@ static napi_value RunTriOp(napi_env env, napi_callback_info info, MLXTriOpFn fn)
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
 static napi_value Export_Sigmoid(napi_env env, napi_callback_info info) {
-  return RunUnaryFastOp(env, info, mlx_sigmoid);
+  return DispatchUnaryArrayOp(env, info, mlx_sigmoid, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
 }
 
 static napi_value Export_Tanh(napi_env env, napi_callback_info info) {
-  return RunUnaryFastOp(env, info, mlx_tanh);
+  return DispatchUnaryArrayOp(env, info, mlx_tanh, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
 }
 
 static napi_value Export_Erf(napi_env env, napi_callback_info info) {
-  return RunUnaryFastOp(env, info, mlx_erf);
+  return DispatchUnaryArrayOp(env, info, mlx_erf, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
 }
 
 static napi_value Export_Tril(napi_env env, napi_callback_info info) {
@@ -706,38 +671,16 @@ static void GC_FinalizeMetalKernelResource(napi_env env, void *finalize_data, vo
 }
 
 static bool ExtractMetalKernelResource(napi_env env, napi_value val, MetalKernelResource **out_res) {
-  napi_valuetype type;
-  if (napi_typeof(env, val, &type) != napi_ok || type != napi_external) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native MetalKernelResource handle");
-    return false;
-  }
-
   MetalKernelResource *res = NULL;
-  if (napi_get_value_external(env, val, (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != METAL_KERNEL_RESOURCE_MAGIC) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native MetalKernelResource handle");
+  if (!ExtractTypedExternal(env, val, METAL_KERNEL_RESOURCE_MAGIC, "Invalid native MetalKernelResource handle", (void **)&res)) {
     return false;
   }
-
   if (!res->alive || res->kernel.ctx == NULL) {
     ThrowMLXError(env, "MLX_ERR_DISPOSED", "Cannot execute a disposed MLXMetalKernel");
     return false;
   }
-
   *out_res = res;
   return true;
-}
-
-static bool ExtractHeapUtf8String(
-  napi_env env,
-  napi_value val,
-  bool allow_null_as_empty,
-  bool require_non_empty,
-  char **out_str,
-  const char *err_msg
-) {
-  return ExtractUTF8HeapNoNul(env, val, allow_null_as_empty, require_non_empty, out_str, err_msg);
 }
 
 static bool ExtractVectorStringArg(
@@ -777,7 +720,7 @@ static bool ExtractVectorStringArg(
       return false;
     }
     char *item_str = NULL;
-    if (!ExtractHeapUtf8String(env, elem, false, true, &item_str, err_msg)) {
+    if (!ExtractUTF8HeapNoNul(env, elem, false, true, &item_str, err_msg)) {
       mlx_vector_string_free(vec);
       return false;
     }
@@ -809,19 +752,11 @@ static napi_value Export_FastMetalKernelNew(napi_env env, napi_callback_info inf
   uint32_t num_outputs = 0;
   napi_value result = NULL;
 
-  if (!ExtractHeapUtf8String(env, args[0], false, true, &name, "fastMetalKernel name must be a non-empty string")) {
-    goto cleanup;
-  }
-  if (!ExtractVectorStringArg(env, args[1], true, &input_names, &num_inputs, "fastMetalKernel inputNames must be an array of non-empty strings")) {
-    goto cleanup;
-  }
-  if (!ExtractVectorStringArg(env, args[2], false, &output_names, &num_outputs, "fastMetalKernel outputNames must be a non-empty array of non-empty strings")) {
-    goto cleanup;
-  }
-  if (!ExtractHeapUtf8String(env, args[3], false, true, &source, "fastMetalKernel source must be a non-empty MSL string")) {
-    goto cleanup;
-  }
-  if (!ExtractHeapUtf8String(env, args[4], true, false, &header, "fastMetalKernel header must be a string")) {
+  if (!ExtractUTF8HeapNoNul(env, args[0], false, true, &name, "fastMetalKernel name must be a non-empty string") ||
+      !ExtractVectorStringArg(env, args[1], true, &input_names, &num_inputs, "fastMetalKernel inputNames must be an array of non-empty strings") ||
+      !ExtractVectorStringArg(env, args[2], false, &output_names, &num_outputs, "fastMetalKernel outputNames must be a non-empty array of non-empty strings") ||
+      !ExtractUTF8HeapNoNul(env, args[3], false, true, &source, "fastMetalKernel source must be a non-empty MSL string") ||
+      !ExtractUTF8HeapNoNul(env, args[4], true, false, &header, "fastMetalKernel header must be a string")) {
     goto cleanup;
   }
 
@@ -885,21 +820,13 @@ static napi_value Export_FreeMetalKernel(napi_env env, napi_callback_info info) 
   napi_value args[1];
   if (!GetArgs(env, info, 1, args)) return NULL;
 
-  napi_valuetype type;
-  if (napi_typeof(env, args[0], &type) != napi_ok || type != napi_external) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native MetalKernelResource handle");
-  }
-
   MetalKernelResource *res = NULL;
-  if (napi_get_value_external(env, args[0], (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != METAL_KERNEL_RESOURCE_MAGIC) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native MetalKernelResource handle");
+  if (!ExtractTypedExternal(env, args[0], METAL_KERNEL_RESOURCE_MAGIC, "Invalid native MetalKernelResource handle", (void **)&res)) {
+    return NULL;
   }
 
-  bool freed = DestroyMetalKernelResource(res);
   napi_value out;
-  napi_get_boolean(env, freed, &out);
+  napi_get_boolean(env, DestroyMetalKernelResource(res), &out);
   return out;
 }
 
@@ -1028,7 +955,7 @@ static napi_value Export_FastMetalKernelApply(napi_env env, napi_callback_info i
       goto cleanup;
     }
     char *tname = NULL;
-    if (!ExtractHeapUtf8String(env, name_v, false, true, &tname, "Metal kernel template parameter name must be non-empty")) {
+    if (!ExtractUTF8HeapNoNul(env, name_v, false, true, &tname, "Metal kernel template parameter name must be non-empty")) {
       goto cleanup;
     }
     int32_t kind = -1;

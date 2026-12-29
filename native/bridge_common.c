@@ -155,28 +155,258 @@ napi_value WrapMLXArray(napi_env env, mlx_array arr) {
   return ext;
 }
 
-bool ExtractMLXArray(napi_env env, napi_value val, mlx_array *out) {
+bool ExtractTypedExternal(
+  napi_env env,
+  napi_value val,
+  uint32_t expected_magic,
+  const char *err_msg,
+  void **out_ptr
+) {
   napi_valuetype type;
-  if (napi_typeof(env, val, &type) != napi_ok || type != napi_external) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native MLXArray resource handle");
+  void *raw = NULL;
+  if (napi_typeof(env, val, &type) != napi_ok ||
+      type != napi_external ||
+      napi_get_value_external(env, val, &raw) != napi_ok ||
+      raw == NULL ||
+      *(const uint32_t *)raw != expected_magic) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", err_msg);
     return false;
   }
+  *out_ptr = raw;
+  return true;
+}
 
+bool ExtractMLXArray(napi_env env, napi_value val, mlx_array *out) {
   ArrayResource *res = NULL;
-  if (napi_get_value_external(env, val, (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != ARRAY_RESOURCE_MAGIC) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native MLXArray resource handle");
+  if (!ExtractTypedExternal(env, val, ARRAY_RESOURCE_MAGIC, "Invalid native MLXArray resource handle", (void **)&res)) {
     return false;
   }
-
   if (!res->alive || res->arr.ctx == NULL) {
     ThrowMLXError(env, "MLX_ERR_DISPOSED", "Cannot operate on a disposed MLXArray");
     return false;
   }
-
   *out = res->arr;
   return true;
+}
+
+bool ExtractOptionalMLXArray(napi_env env, napi_value val, mlx_array *out) {
+  napi_valuetype type;
+  if (napi_typeof(env, val, &type) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect optional tensor argument");
+    return false;
+  }
+  if (type == napi_null || type == napi_undefined) {
+    *out = mlx_array_new();
+    return true;
+  }
+  return ExtractMLXArray(env, val, out);
+}
+
+napi_value WrapArrayPairObject(
+  napi_env env,
+  mlx_array a,
+  const char *key_a,
+  mlx_array b,
+  const char *key_b
+) {
+  napi_value ext_a = WrapMLXArray(env, a);
+  if (ext_a == NULL) {
+    SafeFreeArray(&b);
+    return NULL;
+  }
+  napi_value ext_b = WrapMLXArray(env, b);
+  if (ext_b == NULL) {
+    return NULL;
+  }
+  napi_value obj;
+  if (napi_create_object(env, &obj) != napi_ok ||
+      napi_set_named_property(env, obj, key_a, ext_a) != napi_ok ||
+      napi_set_named_property(env, obj, key_b, ext_b) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to construct native tensor pair object");
+  }
+  return obj;
+}
+
+napi_value DispatchUnaryArrayOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXUnaryArrayOpFn fn,
+  mlx_stream stream,
+  const char *err_code
+) {
+  napi_value args[1];
+  if (!GetArgs(env, info, 1, args) || !EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = fn(&out, a, stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, err_code)) {
+    SafeFreeArray(&out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+napi_value DispatchBinaryArrayOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXBinaryArrayOpFn fn,
+  mlx_stream stream,
+  const char *err_code
+) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+
+  mlx_array a, b;
+  if (!ExtractMLXArray(env, args[0], &a) || !ExtractMLXArray(env, args[1], &b)) return NULL;
+
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = fn(&out, a, b, stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, err_code)) {
+    SafeFreeArray(&out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+napi_value DispatchOptionalAxisOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXUnaryArrayOpFn flat_fn,
+  MLXAxisUnaryOpFn axis_fn,
+  const char *err_code
+) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  napi_valuetype ax_type;
+  if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect axis argument");
+  }
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = flat_fn(&out, a, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    int32_t axis = 0;
+    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
+      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "axis must be an integer or null");
+    }
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = axis_fn(&out, a, (int)axis, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, err_code)) {
+    SafeFreeArray(&out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+napi_value DispatchOptionalAxesOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXAllAxesOpFn all_fn,
+  MLXExplicitAxesOpFn axes_fn,
+  const char *err_code
+) {
+  napi_value args[2];
+  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = all_fn(&out, a, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    const int *axes = NULL;
+    size_t axes_len = 0;
+    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
+    int dummy = 0;
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = axes_fn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, err_code)) {
+    SafeFreeArray(&out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
+}
+
+napi_value DispatchAxesFlagOp(
+  napi_env env,
+  napi_callback_info info,
+  MLXAllFlagOpFn all_fn,
+  MLXAxesFlagOpFn axes_fn,
+  const char *err_code
+) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args) || !EnsureMetalReady(env)) return NULL;
+
+  mlx_array a;
+  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
+
+  bool flag = false;
+  if (napi_get_value_bool(env, args[2], &flag) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Expected a boolean option flag");
+  }
+
+  napi_valuetype ax_type;
+  napi_typeof(env, args[1], &ax_type);
+
+  mlx_array out = mlx_array_new();
+  int status = 0;
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = all_fn(&out, a, flag, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  } else {
+    const int *axes = NULL;
+    size_t axes_len = 0;
+    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
+    int dummy = 0;
+    pthread_mutex_lock(&g_eval_mutex);
+    ResetMLXError();
+    status = axes_fn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, flag, g_gpu_stream);
+    pthread_mutex_unlock(&g_eval_mutex);
+  }
+
+  if (!CheckMLXStatus(env, status, err_code)) {
+    SafeFreeArray(&out);
+    return NULL;
+  }
+  return WrapMLXArray(env, out);
 }
 
 bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args) {

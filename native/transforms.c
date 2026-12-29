@@ -66,6 +66,19 @@ static bool RethrowPendingJSException(napi_env env) {
   return true;
 }
 
+static void CapturePendingJSException(napi_env env) {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    napi_value exc = NULL;
+    napi_get_and_clear_last_exception(env, &exc);
+    if (!tls_pending_js_exc.active && exc != NULL) {
+      napi_create_reference(env, exc, 1, &tls_pending_js_exc.err_ref);
+      tls_pending_js_exc.env = env;
+      tls_pending_js_exc.active = true;
+    }
+  }
+}
+
 static void DrainDeferredClosurePayloads(napi_env env) {
   ClosurePayload *to_free_head = NULL;
 
@@ -283,16 +296,7 @@ static int Trampoline_InvokeJS(
     }
     napi_value wrapped = WrapMLXArray(env, item);
     if (wrapped == NULL) {
-      bool pending = false;
-      if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
-        napi_value exc = NULL;
-        napi_get_and_clear_last_exception(env, &exc);
-        if (!tls_pending_js_exc.active && exc != NULL) {
-          napi_create_reference(env, exc, 1, &tls_pending_js_exc.err_ref);
-          tls_pending_js_exc.env = env;
-          tls_pending_js_exc.active = true;
-        }
-      }
+      CapturePendingJSException(env);
       napi_close_handle_scope(env, scope);
       return 1;
     }
@@ -309,13 +313,7 @@ static int Trampoline_InvokeJS(
 
   bool has_exc = false;
   if (call_st != napi_ok || (napi_is_exception_pending(env, &has_exc) == napi_ok && has_exc)) {
-    napi_value exc = NULL;
-    napi_get_and_clear_last_exception(env, &exc);
-    if (!tls_pending_js_exc.active && exc != NULL) {
-      napi_create_reference(env, exc, 1, &tls_pending_js_exc.err_ref);
-      tls_pending_js_exc.env = env;
-      tls_pending_js_exc.active = true;
-    }
+    CapturePendingJSException(env);
     napi_close_handle_scope(env, scope);
     return 1;
   }
@@ -327,13 +325,7 @@ static int Trampoline_InvokeJS(
       napi_get_array_length(env, js_ret, &out_len) != napi_ok ||
       out_len == 0) {
     ThrowMLXError(env, "MLX_ERR_INVALID_RETURN", "Transform trace callback must return a non-empty array of tensor handles");
-    napi_value exc = NULL;
-    napi_get_and_clear_last_exception(env, &exc);
-    if (!tls_pending_js_exc.active && exc != NULL) {
-      napi_create_reference(env, exc, 1, &tls_pending_js_exc.err_ref);
-      tls_pending_js_exc.env = env;
-      tls_pending_js_exc.active = true;
-    }
+    CapturePendingJSException(env);
     napi_close_handle_scope(env, scope);
     return 1;
   }
@@ -353,13 +345,7 @@ static int Trampoline_InvokeJS(
         }
       }
       ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to allocate MLX closure output vector");
-      napi_value exc = NULL;
-      napi_get_and_clear_last_exception(env, &exc);
-      if (!tls_pending_js_exc.active && exc != NULL) {
-        napi_create_reference(env, exc, 1, &tls_pending_js_exc.err_ref);
-        tls_pending_js_exc.env = env;
-        tls_pending_js_exc.active = true;
-      }
+      CapturePendingJSException(env);
       napi_close_handle_scope(env, scope);
       return 1;
     }
@@ -393,13 +379,7 @@ static int Trampoline_InvokeJS(
 
   if (!extract_ok) {
     ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Transform trace callback returned an invalid or disposed MLXArray handle");
-    napi_value exc = NULL;
-    napi_get_and_clear_last_exception(env, &exc);
-    if (!tls_pending_js_exc.active && exc != NULL) {
-      napi_create_reference(env, exc, 1, &tls_pending_js_exc.err_ref);
-      tls_pending_js_exc.env = env;
-      tls_pending_js_exc.active = true;
-    }
+    CapturePendingJSException(env);
     napi_close_handle_scope(env, scope);
     return 1;
   }
@@ -496,16 +476,8 @@ static void GC_FinalizeClosureResource(napi_env env, void *finalize_data, void *
 }
 
 static bool ExtractClosureResource(napi_env env, napi_value val, ClosureResource **out_res) {
-  napi_valuetype type;
-  if (napi_typeof(env, val, &type) != napi_ok || type != napi_external) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native ClosureResource handle");
-    return false;
-  }
   ClosureResource *res = NULL;
-  if (napi_get_value_external(env, val, (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != CLOSURE_RESOURCE_MAGIC) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native ClosureResource handle");
+  if (!ExtractTypedExternal(env, val, CLOSURE_RESOURCE_MAGIC, "Invalid native ClosureResource handle", (void **)&res)) {
     return false;
   }
   if (!res->alive || res->cls.ctx == NULL) {
@@ -537,16 +509,8 @@ static void GC_FinalizeValueAndGradResource(napi_env env, void *finalize_data, v
 }
 
 static bool ExtractValueAndGradResource(napi_env env, napi_value val, ValueAndGradResource **out_res) {
-  napi_valuetype type;
-  if (napi_typeof(env, val, &type) != napi_ok || type != napi_external) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native ValueAndGradResource handle");
-    return false;
-  }
   ValueAndGradResource *res = NULL;
-  if (napi_get_value_external(env, val, (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != VALUE_AND_GRAD_RESOURCE_MAGIC) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native ValueAndGradResource handle");
+  if (!ExtractTypedExternal(env, val, VALUE_AND_GRAD_RESOURCE_MAGIC, "Invalid native ValueAndGradResource handle", (void **)&res)) {
     return false;
   }
   if (!res->alive || res->vag.ctx == NULL) {
@@ -561,25 +525,51 @@ static bool ExtractValueAndGradResource(napi_env env, napi_value val, ValueAndGr
 // EXPORTS: stopGradient, cloneArrayRef, vjp, jvp, valueAndGrad, checkpoint
 // ============================================================================
 
-static napi_value Export_StopGradient(napi_env env, napi_callback_info info) {
-  napi_value args[1];
-  if (!GetArgs(env, info, 1, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  mlx_array out = mlx_array_new();
-  pthread_mutex_lock(&g_eval_mutex);
-  ResetMLXError();
-  int status = mlx_stop_gradient(&out, a, g_gpu_stream);
-  pthread_mutex_unlock(&g_eval_mutex);
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+static napi_value WrapVectorPairObject(
+  napi_env env,
+  mlx_vector_array vec_a,
+  const char *key_a,
+  mlx_vector_array vec_b,
+  const char *key_b
+) {
+  napi_value js_a = WrapVectorArrayToJS(env, vec_a);
+  if (js_a == NULL) {
+    if (vec_b.ctx != NULL) mlx_vector_array_free(vec_b);
     return NULL;
   }
-  return WrapMLXArray(env, out);
+  napi_value js_b = WrapVectorArrayToJS(env, vec_b);
+  if (js_b == NULL) return NULL;
+
+  napi_value out_obj;
+  if (napi_create_object(env, &out_obj) != napi_ok ||
+      napi_set_named_property(env, out_obj, key_a, js_a) != napi_ok ||
+      napi_set_named_property(env, out_obj, key_b, js_b) != napi_ok) {
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to construct transform result object");
+  }
+  return out_obj;
+}
+
+static napi_value WrapClosureResourceExternal(napi_env env, mlx_closure cls) {
+  ClosureResource *res = (ClosureResource *)malloc(sizeof(ClosureResource));
+  if (res == NULL) {
+    mlx_closure_free(cls);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating ClosureResource");
+  }
+  res->magic = CLOSURE_RESOURCE_MAGIC;
+  res->cls = cls;
+  res->alive = true;
+
+  napi_value ext = NULL;
+  if (napi_create_external(env, res, GC_FinalizeClosureResource, NULL, &ext) != napi_ok) {
+    DestroyClosureResource(res);
+    free(res);
+    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to wrap ClosureResource external");
+  }
+  return ext;
+}
+
+static napi_value Export_StopGradient(napi_env env, napi_callback_info info) {
+  return DispatchUnaryArrayOp(env, info, mlx_stop_gradient, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
 }
 
 static napi_value Export_CloneArrayRef(napi_env env, napi_callback_info info) {
@@ -604,11 +594,9 @@ static napi_value Export_CloneArrayRef(napi_env env, napi_callback_info info) {
 
 static napi_value RunJacobianProduct(napi_env env, napi_callback_info info, bool is_jvp) {
   const char *vec_key = is_jvp ? "jvps" : "vjps";
-  const char *op_name = is_jvp ? "jvp" : "vjp";
 
   napi_value args[3];
-  if (!GetArgs(env, info, 3, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 3, args) || !EnsureMetalReady(env)) return NULL;
   DrainDeferredClosurePayloads(env);
 
   mlx_closure cls = { NULL };
@@ -667,26 +655,7 @@ static napi_value RunJacobianProduct(napi_env env, napi_callback_info info, bool
     if (res_grads.ctx != NULL) mlx_vector_array_free(res_grads);
     return NULL;
   }
-
-  napi_value js_outs = WrapVectorArrayToJS(env, res_outs);
-  if (js_outs == NULL) {
-    if (res_grads.ctx != NULL) mlx_vector_array_free(res_grads);
-    return NULL;
-  }
-  napi_value js_grads = WrapVectorArrayToJS(env, res_grads);
-  if (js_grads == NULL) {
-    return NULL;
-  }
-
-  napi_value out_obj;
-  if (napi_create_object(env, &out_obj) != napi_ok ||
-      napi_set_named_property(env, out_obj, "outputs", js_outs) != napi_ok ||
-      napi_set_named_property(env, out_obj, vec_key, js_grads) != napi_ok) {
-    char msg[64];
-    snprintf(msg, sizeof(msg), "Failed to construct %s result object", op_name);
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", msg);
-  }
-  return out_obj;
+  return WrapVectorPairObject(env, res_outs, "outputs", res_grads, vec_key);
 }
 
 static napi_value Export_Vjp(napi_env env, napi_callback_info info) {
@@ -791,39 +760,16 @@ static napi_value Export_ValueAndGradApply(napi_env env, napi_callback_info info
     if (res_grads.ctx != NULL) mlx_vector_array_free(res_grads);
     return NULL;
   }
-
-  napi_value js_vals = WrapVectorArrayToJS(env, res_vals);
-  if (js_vals == NULL) {
-    if (res_grads.ctx != NULL) mlx_vector_array_free(res_grads);
-    return NULL;
-  }
-  napi_value js_grads = WrapVectorArrayToJS(env, res_grads);
-  if (js_grads == NULL) {
-    return NULL;
-  }
-
-  napi_value out_obj;
-  if (napi_create_object(env, &out_obj) != napi_ok ||
-      napi_set_named_property(env, out_obj, "values", js_vals) != napi_ok ||
-      napi_set_named_property(env, out_obj, "grads", js_grads) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to construct valueAndGrad result object");
-  }
-  return out_obj;
+  return WrapVectorPairObject(env, res_vals, "values", res_grads, "grads");
 }
 
 static napi_value Export_FreeValueAndGrad(napi_env env, napi_callback_info info) {
   napi_value args[1];
   if (!GetArgs(env, info, 1, args)) return NULL;
 
-  napi_valuetype type;
-  if (napi_typeof(env, args[0], &type) != napi_ok || type != napi_external) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native ValueAndGradResource handle");
-  }
   ValueAndGradResource *res = NULL;
-  if (napi_get_value_external(env, args[0], (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != VALUE_AND_GRAD_RESOURCE_MAGIC) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native ValueAndGradResource handle");
+  if (!ExtractTypedExternal(env, args[0], VALUE_AND_GRAD_RESOURCE_MAGIC, "Invalid native ValueAndGradResource handle", (void **)&res)) {
+    return NULL;
   }
 
   bool freed = DestroyValueAndGradResource(res);
@@ -855,24 +801,7 @@ static napi_value Export_CheckpointNew(napi_env env, napi_callback_info info) {
     if (ckpt_cls.ctx != NULL) mlx_closure_free(ckpt_cls);
     return NULL;
   }
-
-  ClosureResource *res = (ClosureResource *)malloc(sizeof(ClosureResource));
-  if (res == NULL) {
-    mlx_closure_free(ckpt_cls);
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating ClosureResource");
-  }
-
-  res->magic = CLOSURE_RESOURCE_MAGIC;
-  res->cls = ckpt_cls;
-  res->alive = true;
-
-  napi_value ext = NULL;
-  if (napi_create_external(env, res, GC_FinalizeClosureResource, NULL, &ext) != napi_ok) {
-    DestroyClosureResource(res);
-    free(res);
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to wrap ClosureResource external");
-  }
-  return ext;
+  return WrapClosureResourceExternal(env, ckpt_cls);
 }
 
 static napi_value Export_ClosureApply(napi_env env, napi_callback_info info) {
@@ -928,15 +857,9 @@ static napi_value Export_FreeClosure(napi_env env, napi_callback_info info) {
   napi_value args[1];
   if (!GetArgs(env, info, 1, args)) return NULL;
 
-  napi_valuetype type;
-  if (napi_typeof(env, args[0], &type) != napi_ok || type != napi_external) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Expected a native ClosureResource handle");
-  }
   ClosureResource *res = NULL;
-  if (napi_get_value_external(env, args[0], (void **)&res) != napi_ok ||
-      res == NULL ||
-      res->magic != CLOSURE_RESOURCE_MAGIC) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_RESOURCE", "Invalid native ClosureResource handle");
+  if (!ExtractTypedExternal(env, args[0], CLOSURE_RESOURCE_MAGIC, "Invalid native ClosureResource handle", (void **)&res)) {
+    return NULL;
   }
 
   bool freed = DestroyClosureResource(res);
@@ -980,56 +903,29 @@ static napi_value Export_CompileNew(napi_env env, napi_callback_info info) {
     if (compiled_cls.ctx != NULL) mlx_closure_free(compiled_cls);
     return NULL;
   }
+  return WrapClosureResourceExternal(env, compiled_cls);
+}
 
-  ClosureResource *res = (ClosureResource *)malloc(sizeof(ClosureResource));
-  if (res == NULL) {
-    mlx_closure_free(compiled_cls);
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Out of memory allocating ClosureResource for compile");
-  }
-
-  res->magic = CLOSURE_RESOURCE_MAGIC;
-  res->cls = compiled_cls;
-  res->alive = true;
-
-  napi_value ext = NULL;
-  if (napi_create_external(env, res, GC_FinalizeClosureResource, NULL, &ext) != napi_ok) {
-    DestroyClosureResource(res);
-    free(res);
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to wrap compiled ClosureResource external");
-  }
-  return ext;
+static napi_value DispatchCompileToggle(napi_env env, int (*toggle_fn)(void)) {
+  EnsureEvalMutexReady();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = toggle_fn();
+  pthread_mutex_unlock(&g_eval_mutex);
+  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
 }
 
 static napi_value Export_EnableCompile(napi_env env, napi_callback_info info) {
   (void)info;
-  EnsureEvalMutexReady();
-
-  pthread_mutex_lock(&g_eval_mutex);
-  ResetMLXError();
-  int status = mlx_enable_compile();
-  pthread_mutex_unlock(&g_eval_mutex);
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
-
-  napi_value undef;
-  napi_get_undefined(env, &undef);
-  return undef;
+  return DispatchCompileToggle(env, mlx_enable_compile);
 }
 
 static napi_value Export_DisableCompile(napi_env env, napi_callback_info info) {
   (void)info;
-  EnsureEvalMutexReady();
-
-  pthread_mutex_lock(&g_eval_mutex);
-  ResetMLXError();
-  int status = mlx_disable_compile();
-  pthread_mutex_unlock(&g_eval_mutex);
-
-  if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
-
-  napi_value undef;
-  napi_get_undefined(env, &undef);
-  return undef;
+  return DispatchCompileToggle(env, mlx_disable_compile);
 }
 
 static napi_value Export_SetCompileMode(napi_env env, napi_callback_info info) {

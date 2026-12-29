@@ -46,27 +46,77 @@ static bool ValidateFftAxisAndN(
   return true;
 }
 
+static bool AssertMatchingArrayShapes(napi_env env, mlx_array a, mlx_array b, const char *err_msg) {
+  size_t a_ndim = mlx_array_ndim(a);
+  if (a_ndim != mlx_array_ndim(b)) {
+    ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", err_msg);
+    return false;
+  }
+  const int *a_shape = mlx_array_shape(a);
+  const int *b_shape = mlx_array_shape(b);
+  for (size_t d = 0; d < a_ndim; d++) {
+    if (a_shape[d] != b_shape[d]) {
+      ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", err_msg);
+      return false;
+    }
+  }
+  return true;
+}
+
+static int BuildComplexFromPairLocked(mlx_array real_arr, mlx_array imag_arr, mlx_array *out_complex) {
+  mlx_array real_c = mlx_array_new();
+  mlx_array imag_c = mlx_array_new();
+  mlx_array j_unit = mlx_array_new_complex(0.0f, 1.0f);
+  mlx_array imag_j = mlx_array_new();
+
+  int status = (j_unit.ctx != NULL && !tls_has_error) ? 0 : 1;
+  if (status == 0) status = mlx_astype(&real_c, real_arr, MLX_COMPLEX64, g_gpu_stream);
+  if (status == 0 && !tls_has_error) status = mlx_astype(&imag_c, imag_arr, MLX_COMPLEX64, g_gpu_stream);
+  if (status == 0 && !tls_has_error) status = mlx_multiply(&imag_j, imag_c, j_unit, g_gpu_stream);
+  if (status == 0 && !tls_has_error) status = mlx_add(out_complex, real_c, imag_j, g_gpu_stream);
+
+  SafeFreeArray(&real_c);
+  SafeFreeArray(&imag_c);
+  SafeFreeArray(&j_unit);
+  SafeFreeArray(&imag_j);
+  return status;
+}
+
+static int SplitComplexToPairLocked(mlx_array spec, mlx_array *out_real, mlx_array *out_imag) {
+  int status = mlx_real(out_real, spec, g_gpu_stream);
+  if (status == 0 && !tls_has_error) {
+    status = mlx_imag(out_imag, spec, g_gpu_stream);
+  }
+  return status;
+}
+
+static bool ExtractInt32Tuple(napi_env env, const napi_value *vals, size_t count, int32_t *out, const char *err_msg) {
+  for (size_t i = 0; i < count; i++) {
+    if (napi_get_value_int32(env, vals[i], &out[i]) != napi_ok) {
+      ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
+      return false;
+    }
+  }
+  return true;
+}
+
 // driver.rfft(a, n, axis, normCode) -> { real, imag } (both float32 MLXArray handles)
 static napi_value Export_Rfft(napi_env env, napi_callback_info info) {
   napi_value args[4];
-  if (!GetArgs(env, info, 4, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 4, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
   if (!ExtractMLXArray(env, args[0], &a)) return NULL;
 
-  int32_t n = 0;
-  int32_t axis = -1;
-  if (napi_get_value_int32(env, args[1], &n) != napi_ok ||
-      napi_get_value_int32(env, args[2], &axis) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "rfft requires integer n and axis");
-  }
+  int32_t params[2] = { 0, -1 };
+  if (!ExtractInt32Tuple(env, &args[1], 2, params, "rfft requires integer n and axis")) return NULL;
 
   mlx_fft_norm norm;
-  if (!ExtractFftNormArg(env, args[3], &norm)) return NULL;
-
   int norm_axis = 0;
-  if (!ValidateFftAxisAndN(env, a, n, axis, &norm_axis)) return NULL;
+  if (!ExtractFftNormArg(env, args[3], &norm) ||
+      !ValidateFftAxisAndN(env, a, params[0], params[1], &norm_axis)) {
+    return NULL;
+  }
 
   mlx_array spec = mlx_array_new();
   mlx_array real_arr = mlx_array_new();
@@ -74,41 +124,20 @@ static napi_value Export_Rfft(napi_env env, napi_callback_info info) {
 
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  int status = mlx_fft_rfft(&spec, a, (int)n, norm_axis, norm, g_gpu_stream);
+  int status = mlx_fft_rfft(&spec, a, (int)params[0], norm_axis, norm, g_gpu_stream);
   if (status == 0 && !tls_has_error) {
-    status = mlx_real(&real_arr, spec, g_gpu_stream);
-  }
-  if (status == 0 && !tls_has_error) {
-    status = mlx_imag(&imag_arr, spec, g_gpu_stream);
+    status = SplitComplexToPairLocked(spec, &real_arr, &imag_arr);
   }
   pthread_mutex_unlock(&g_eval_mutex);
 
-  if (spec.ctx != NULL) mlx_array_free(spec);
+  SafeFreeArray(&spec);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (real_arr.ctx != NULL) mlx_array_free(real_arr);
-    if (imag_arr.ctx != NULL) mlx_array_free(imag_arr);
+    SafeFreeArray(&real_arr);
+    SafeFreeArray(&imag_arr);
     return NULL;
   }
-
-  napi_value js_real = WrapMLXArray(env, real_arr);
-  if (js_real == NULL) {
-    if (imag_arr.ctx != NULL) mlx_array_free(imag_arr);
-    return NULL;
-  }
-
-  napi_value js_imag = WrapMLXArray(env, imag_arr);
-  if (js_imag == NULL) {
-    return NULL;
-  }
-
-  napi_value out_obj;
-  if (napi_create_object(env, &out_obj) != napi_ok ||
-      napi_set_named_property(env, out_obj, "real", js_real) != napi_ok ||
-      napi_set_named_property(env, out_obj, "imag", js_imag) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", "Failed to construct rfft result object");
-  }
-  return out_obj;
+  return WrapArrayPairObject(env, real_arr, "real", imag_arr, "imag");
 }
 
 // driver.rfftMagnitude(a, n, axis, normCode, power) -> float32 MLXArray handle
@@ -174,75 +203,40 @@ static napi_value Export_RfftMagnitude(napi_env env, napi_callback_info info) {
 // driver.irfft(real, imag, n, axis, normCode) -> float32 MLXArray handle
 static napi_value Export_Irfft(napi_env env, napi_callback_info info) {
   napi_value args[5];
-  if (!GetArgs(env, info, 5, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 5, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array real_arr, imag_arr;
-  if (!ExtractMLXArray(env, args[0], &real_arr)) return NULL;
-  if (!ExtractMLXArray(env, args[1], &imag_arr)) return NULL;
-
-  size_t r_ndim = mlx_array_ndim(real_arr);
-  size_t i_ndim = mlx_array_ndim(imag_arr);
-  if (r_ndim != i_ndim) {
-    return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "irfft real and imag tensors must have matching shapes");
-  }
-  const int *r_shape = mlx_array_shape(real_arr);
-  const int *i_shape = mlx_array_shape(imag_arr);
-  for (size_t d = 0; d < r_ndim; d++) {
-    if (r_shape[d] != i_shape[d]) {
-      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "irfft real and imag tensors must have matching shapes");
-    }
+  if (!ExtractMLXArray(env, args[0], &real_arr) ||
+      !ExtractMLXArray(env, args[1], &imag_arr) ||
+      !AssertMatchingArrayShapes(env, real_arr, imag_arr, "irfft real and imag tensors must have matching shapes")) {
+    return NULL;
   }
 
-  int32_t n = 0;
-  int32_t axis = -1;
-  if (napi_get_value_int32(env, args[2], &n) != napi_ok ||
-      napi_get_value_int32(env, args[3], &axis) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "irfft requires integer n and axis");
-  }
+  int32_t params[2] = { 0, -1 };
+  if (!ExtractInt32Tuple(env, &args[2], 2, params, "irfft requires integer n and axis")) return NULL;
 
   mlx_fft_norm norm;
-  if (!ExtractFftNormArg(env, args[4], &norm)) return NULL;
-
   int norm_axis = 0;
-  if (!ValidateFftAxisAndN(env, real_arr, n, axis, &norm_axis)) return NULL;
+  if (!ExtractFftNormArg(env, args[4], &norm) ||
+      !ValidateFftAxisAndN(env, real_arr, params[0], params[1], &norm_axis)) {
+    return NULL;
+  }
 
-  mlx_array real_c = mlx_array_new();
-  mlx_array imag_c = mlx_array_new();
-  mlx_array j_unit = mlx_array_new();
-  mlx_array imag_j = mlx_array_new();
   mlx_array spec = mlx_array_new();
   mlx_array out = mlx_array_new();
 
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  j_unit = mlx_array_new_complex(0.0f, 1.0f);
-  int status = (j_unit.ctx != NULL && !tls_has_error) ? 0 : 1;
-  if (status == 0) {
-    status = mlx_astype(&real_c, real_arr, MLX_COMPLEX64, g_gpu_stream);
-  }
+  int status = BuildComplexFromPairLocked(real_arr, imag_arr, &spec);
   if (status == 0 && !tls_has_error) {
-    status = mlx_astype(&imag_c, imag_arr, MLX_COMPLEX64, g_gpu_stream);
-  }
-  if (status == 0 && !tls_has_error) {
-    status = mlx_multiply(&imag_j, imag_c, j_unit, g_gpu_stream);
-  }
-  if (status == 0 && !tls_has_error) {
-    status = mlx_add(&spec, real_c, imag_j, g_gpu_stream);
-  }
-  if (status == 0 && !tls_has_error) {
-    status = mlx_fft_irfft(&out, spec, (int)n, norm_axis, norm, g_gpu_stream);
+    status = mlx_fft_irfft(&out, spec, (int)params[0], norm_axis, norm, g_gpu_stream);
   }
   pthread_mutex_unlock(&g_eval_mutex);
 
-  if (real_c.ctx != NULL) mlx_array_free(real_c);
-  if (imag_c.ctx != NULL) mlx_array_free(imag_c);
-  if (j_unit.ctx != NULL) mlx_array_free(j_unit);
-  if (imag_j.ctx != NULL) mlx_array_free(imag_j);
-  if (spec.ctx != NULL) mlx_array_free(spec);
+  SafeFreeArray(&spec);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
@@ -251,10 +245,8 @@ static napi_value Export_Irfft(napi_env env, napi_callback_info info) {
 // Shared helper for driver.fft2 and driver.ifft2:
 // (real, imagOrNull, nInt32[2], axesInt32[2], normCode) -> { real, imag } (both float32 MLXArray handles)
 static napi_value RunComplexFft2(napi_env env, napi_callback_info info, bool inverse) {
-  const char *op_name = inverse ? "ifft2" : "fft2";
   napi_value args[5];
-  if (!GetArgs(env, info, 5, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 5, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array real_arr;
   if (!ExtractMLXArray(env, args[0], &real_arr)) return NULL;
@@ -264,26 +256,11 @@ static napi_value RunComplexFft2(napi_env env, napi_callback_info info, bool inv
     return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "2D FFT operations require at least a 2D tensor");
   }
 
-  napi_valuetype imag_type;
-  if (napi_typeof(env, args[1], &imag_type) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect 2D FFT imaginary operand");
-  }
-
-  bool has_imag = (imag_type != napi_null && imag_type != napi_undefined);
   mlx_array imag_arr = { NULL };
-  if (has_imag) {
-    if (!ExtractMLXArray(env, args[1], &imag_arr)) return NULL;
-    size_t i_ndim = mlx_array_ndim(imag_arr);
-    if (r_ndim != i_ndim) {
-      return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "2D FFT real and imag tensors must have matching shapes");
-    }
-    const int *r_shape = mlx_array_shape(real_arr);
-    const int *i_shape = mlx_array_shape(imag_arr);
-    for (size_t d = 0; d < r_ndim; d++) {
-      if (r_shape[d] != i_shape[d]) {
-        return ThrowMLXError(env, "MLX_ERR_SHAPE_MISMATCH", "2D FFT real and imag tensors must have matching shapes");
-      }
-    }
+  if (!ExtractOptionalMLXArray(env, args[1], &imag_arr)) return NULL;
+  if (imag_arr.ctx != NULL &&
+      !AssertMatchingArrayShapes(env, real_arr, imag_arr, "2D FFT real and imag tensors must have matching shapes")) {
+    return NULL;
   }
 
   const int *n_ptr = NULL;
@@ -315,10 +292,6 @@ static napi_value RunComplexFft2(napi_env env, napi_callback_info info, bool inv
   mlx_fft_norm norm;
   if (!ExtractFftNormArg(env, args[4], &norm)) return NULL;
 
-  mlx_array real_c = mlx_array_new();
-  mlx_array imag_c = mlx_array_new();
-  mlx_array j_unit = mlx_array_new();
-  mlx_array imag_j = mlx_array_new();
   mlx_array in_complex = mlx_array_new();
   mlx_array spec = mlx_array_new();
   mlx_array out_real = mlx_array_new();
@@ -329,72 +302,29 @@ static napi_value RunComplexFft2(napi_env env, napi_callback_info info, bool inv
   int status = 0;
   mlx_array fft_in = real_arr;
 
-  if (has_imag) {
-    j_unit = mlx_array_new_complex(0.0f, 1.0f);
-    status = (j_unit.ctx != NULL && !tls_has_error) ? 0 : 1;
-    if (status == 0) {
-      status = mlx_astype(&real_c, real_arr, MLX_COMPLEX64, g_gpu_stream);
-    }
-    if (status == 0 && !tls_has_error) {
-      status = mlx_astype(&imag_c, imag_arr, MLX_COMPLEX64, g_gpu_stream);
-    }
-    if (status == 0 && !tls_has_error) {
-      status = mlx_multiply(&imag_j, imag_c, j_unit, g_gpu_stream);
-    }
-    if (status == 0 && !tls_has_error) {
-      status = mlx_add(&in_complex, real_c, imag_j, g_gpu_stream);
-      fft_in = in_complex;
-    }
-  }
-
-  if (status == 0 && !tls_has_error) {
-    if (inverse) {
-      status = mlx_fft_ifft2(&spec, fft_in, n_vals, 2, norm_axes, 2, norm, g_gpu_stream);
-    } else {
-      status = mlx_fft_fft2(&spec, fft_in, n_vals, 2, norm_axes, 2, norm, g_gpu_stream);
-    }
+  if (imag_arr.ctx != NULL) {
+    status = BuildComplexFromPairLocked(real_arr, imag_arr, &in_complex);
+    fft_in = in_complex;
   }
   if (status == 0 && !tls_has_error) {
-    status = mlx_real(&out_real, spec, g_gpu_stream);
+    status = inverse
+      ? mlx_fft_ifft2(&spec, fft_in, n_vals, 2, norm_axes, 2, norm, g_gpu_stream)
+      : mlx_fft_fft2(&spec, fft_in, n_vals, 2, norm_axes, 2, norm, g_gpu_stream);
   }
   if (status == 0 && !tls_has_error) {
-    status = mlx_imag(&out_imag, spec, g_gpu_stream);
+    status = SplitComplexToPairLocked(spec, &out_real, &out_imag);
   }
   pthread_mutex_unlock(&g_eval_mutex);
 
-  if (real_c.ctx != NULL) mlx_array_free(real_c);
-  if (imag_c.ctx != NULL) mlx_array_free(imag_c);
-  if (j_unit.ctx != NULL) mlx_array_free(j_unit);
-  if (imag_j.ctx != NULL) mlx_array_free(imag_j);
-  if (in_complex.ctx != NULL) mlx_array_free(in_complex);
-  if (spec.ctx != NULL) mlx_array_free(spec);
+  SafeFreeArray(&in_complex);
+  SafeFreeArray(&spec);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (out_real.ctx != NULL) mlx_array_free(out_real);
-    if (out_imag.ctx != NULL) mlx_array_free(out_imag);
+    SafeFreeArray(&out_real);
+    SafeFreeArray(&out_imag);
     return NULL;
   }
-
-  napi_value js_real = WrapMLXArray(env, out_real);
-  if (js_real == NULL) {
-    if (out_imag.ctx != NULL) mlx_array_free(out_imag);
-    return NULL;
-  }
-
-  napi_value js_imag = WrapMLXArray(env, out_imag);
-  if (js_imag == NULL) {
-    return NULL;
-  }
-
-  napi_value out_obj;
-  if (napi_create_object(env, &out_obj) != napi_ok ||
-      napi_set_named_property(env, out_obj, "real", js_real) != napi_ok ||
-      napi_set_named_property(env, out_obj, "imag", js_imag) != napi_ok) {
-    char msg[64];
-    snprintf(msg, sizeof(msg), "Failed to construct %s result object", op_name);
-    return ThrowMLXError(env, "MLX_ERR_EVAL_FAILED", msg);
-  }
-  return out_obj;
+  return WrapArrayPairObject(env, out_real, "real", out_imag, "imag");
 }
 
 static napi_value Export_Fft2(napi_env env, napi_callback_info info) {
@@ -609,16 +539,11 @@ static napi_value Export_Conv1d(napi_env env, napi_callback_info info) {
   if (!ExtractMLXArray(env, args[0], &input)) return NULL;
   if (!ExtractMLXArray(env, args[1], &weight)) return NULL;
 
-  int32_t stride = 1;
-  int32_t padding = 0;
-  int32_t dilation = 1;
-  int32_t groups = 1;
-  if (napi_get_value_int32(env, args[2], &stride) != napi_ok ||
-      napi_get_value_int32(env, args[3], &padding) != napi_ok ||
-      napi_get_value_int32(env, args[4], &dilation) != napi_ok ||
-      napi_get_value_int32(env, args[5], &groups) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "conv1d requires integer stride, padding, dilation, and groups");
+  int32_t p[4] = { 1, 0, 1, 1 };
+  if (!ExtractInt32Tuple(env, &args[2], 4, p, "conv1d requires integer stride, padding, dilation, and groups")) {
+    return NULL;
   }
+  int32_t stride = p[0], padding = p[1], dilation = p[2], groups = p[3];
   if (stride <= 0 || padding < 0 || dilation <= 0 || groups <= 0) {
     return ThrowMLXError(
       env,
@@ -669,19 +594,11 @@ static napi_value Export_Conv2d(napi_env env, napi_callback_info info) {
   if (!ExtractMLXArray(env, args[0], &input)) return NULL;
   if (!ExtractMLXArray(env, args[1], &weight)) return NULL;
 
-  int32_t stride_h = 1, stride_w = 1;
-  int32_t pad_h = 0, pad_w = 0;
-  int32_t dil_h = 1, dil_w = 1;
-  int32_t groups = 1;
-  if (napi_get_value_int32(env, args[2], &stride_h) != napi_ok ||
-      napi_get_value_int32(env, args[3], &stride_w) != napi_ok ||
-      napi_get_value_int32(env, args[4], &pad_h) != napi_ok ||
-      napi_get_value_int32(env, args[5], &pad_w) != napi_ok ||
-      napi_get_value_int32(env, args[6], &dil_h) != napi_ok ||
-      napi_get_value_int32(env, args[7], &dil_w) != napi_ok ||
-      napi_get_value_int32(env, args[8], &groups) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "conv2d requires integer stride, padding, dilation, and groups");
+  int32_t p[7] = { 1, 1, 0, 0, 1, 1, 1 };
+  if (!ExtractInt32Tuple(env, &args[2], 7, p, "conv2d requires integer stride, padding, dilation, and groups")) {
+    return NULL;
   }
+  int32_t stride_h = p[0], stride_w = p[1], pad_h = p[2], pad_w = p[3], dil_h = p[4], dil_w = p[5], groups = p[6];
   if (stride_h <= 0 || stride_w <= 0 ||
       pad_h < 0 || pad_w < 0 ||
       dil_h <= 0 || dil_w <= 0 ||
@@ -745,22 +662,16 @@ static napi_value Export_ConvTranspose1d(napi_env env, napi_callback_info info) 
   if (!ExtractMLXArray(env, args[0], &input)) return NULL;
   if (!ExtractMLXArray(env, args[1], &weight)) return NULL;
 
-  int32_t stride = 1;
-  int32_t padding = 0;
-  int32_t dilation = 1;
-  int32_t out_pad = 0;
-  int32_t groups = 1;
-  if (napi_get_value_int32(env, args[2], &stride) != napi_ok ||
-      napi_get_value_int32(env, args[3], &padding) != napi_ok ||
-      napi_get_value_int32(env, args[4], &dilation) != napi_ok ||
-      napi_get_value_int32(env, args[5], &out_pad) != napi_ok ||
-      napi_get_value_int32(env, args[6], &groups) != napi_ok) {
-    return ThrowMLXError(
-      env,
-      "MLX_ERR_INVALID_ARG",
-      "convTranspose1d requires integer stride, padding, dilation, outputPadding, and groups"
-    );
+  int32_t p[5] = { 1, 0, 1, 0, 1 };
+  if (!ExtractInt32Tuple(
+        env,
+        &args[2],
+        5,
+        p,
+        "convTranspose1d requires integer stride, padding, dilation, outputPadding, and groups")) {
+    return NULL;
   }
+  int32_t stride = p[0], padding = p[1], dilation = p[2], out_pad = p[3], groups = p[4];
   if (stride <= 0 || padding < 0 || dilation <= 0 || out_pad < 0 || groups <= 0) {
     return ThrowMLXError(
       env,
@@ -815,26 +726,17 @@ static napi_value Export_ConvTranspose2d(napi_env env, napi_callback_info info) 
   if (!ExtractMLXArray(env, args[0], &input)) return NULL;
   if (!ExtractMLXArray(env, args[1], &weight)) return NULL;
 
-  int32_t stride_h = 1, stride_w = 1;
-  int32_t pad_h = 0, pad_w = 0;
-  int32_t dil_h = 1, dil_w = 1;
-  int32_t out_pad_h = 0, out_pad_w = 0;
-  int32_t groups = 1;
-  if (napi_get_value_int32(env, args[2], &stride_h) != napi_ok ||
-      napi_get_value_int32(env, args[3], &stride_w) != napi_ok ||
-      napi_get_value_int32(env, args[4], &pad_h) != napi_ok ||
-      napi_get_value_int32(env, args[5], &pad_w) != napi_ok ||
-      napi_get_value_int32(env, args[6], &dil_h) != napi_ok ||
-      napi_get_value_int32(env, args[7], &dil_w) != napi_ok ||
-      napi_get_value_int32(env, args[8], &out_pad_h) != napi_ok ||
-      napi_get_value_int32(env, args[9], &out_pad_w) != napi_ok ||
-      napi_get_value_int32(env, args[10], &groups) != napi_ok) {
-    return ThrowMLXError(
-      env,
-      "MLX_ERR_INVALID_ARG",
-      "convTranspose2d requires integer stride, padding, dilation, outputPadding, and groups"
-    );
+  int32_t p[9] = { 1, 1, 0, 0, 1, 1, 0, 0, 1 };
+  if (!ExtractInt32Tuple(
+        env,
+        &args[2],
+        9,
+        p,
+        "convTranspose2d requires integer stride, padding, dilation, outputPadding, and groups")) {
+    return NULL;
   }
+  int32_t stride_h = p[0], stride_w = p[1], pad_h = p[2], pad_w = p[3];
+  int32_t dil_h = p[4], dil_w = p[5], out_pad_h = p[6], out_pad_w = p[7], groups = p[8];
   if (stride_h <= 0 || stride_w <= 0 ||
       pad_h < 0 || pad_w < 0 ||
       dil_h <= 0 || dil_w <= 0 ||
