@@ -269,8 +269,7 @@ function findPeakMelBins (logMelData, numFrames, nMels, centersHz, count = 5) {
 
 function main () {
   if (!isMetalAvailable()) {
-    console.error('Metal GPU device is not available. Skipping Whisper Mel DSP example.')
-    process.exitCode = 1
+    console.log('Skipping example: no Apple Silicon Metal GPU device accessible.')
     return
   }
 

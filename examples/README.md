@@ -1,14 +1,20 @@
 # mlx-array Examples
 
-Zero-dependency, runnable Apple Silicon Metal GPU showcases built on `mlx-array`. Every example checks `isMetalAvailable()` gracefully, runs inside `tidy()` / `asyncTidy()`, and verifies `0 B` active Unified Memory leaked after `clearCache()`.
+Zero-dependency, runnable Apple Silicon Metal GPU showcases built on `mlx-array`. Every example checks `isMetalAvailable()` gracefully, runs inside `tidy()` / `asyncTidy()`, asserts internal numerical & format invariants via `node:assert/strict`, and verifies `0 B` active Unified Memory leaked after `clearCache()`.
+
+Run all 9 examples end-to-end as an automated integration suite via:
+
+```bash
+npm run test:examples
+```
 
 ## Requirements
 
 - Apple Silicon Mac with Metal GPU support
 - Built `mlx-array` native addon in the repo root (`mlx.node` + `default.metallib`)
-- Node.js with ESM and Explicit Resource Management (`using`) support
+- Node.js `>= 24.0.0` with ESM and Explicit Resource Management (`using`) support
 
-## Examples
+## Examples (`01`–`09`)
 
 ### 1. `01-safetensors-rag.js` — Non-blocking Safetensors RAG Search
 
@@ -90,3 +96,39 @@ node examples/06-autograd-lora-train.js
 ```
 
 Demonstrates: `valueAndGrad`, `compile`, `treeFlatten`, `treeMap`, `quantize`, `quantizedMatmul`, `saveSafetensors`, `loadSafetensors`, `tidy`, `disposeAll`, and zero-leak verification.
+
+---
+
+### 7. `07-vae-image-decoder.js` — Latent Image VAE Upsampler & 2D FFT Spectral Filter (PPM/BMP)
+
+Decodes a `[1, 16, 16, 64]` spatial latent tensor through a 3-stage VAE decoder (`groupNorm` + `silu` + `conv2d` residual blocks, `upsampleNearest2d`, and `convTranspose2d` `2×` upsampling stages) into a `[128, 128, 3]` RGB image, applies a 2D frequency-domain `fft2` -> Gaussian ring high-boost filter -> `ifft2` pass across all RGB planes, quantizes to `uint8`, writes and validates uncompressed binary `.ppm` (`P6`) and 24-bit `.bmp` images, and asserts `0 B` leaked Unified Memory.
+
+```bash
+node examples/07-vae-image-decoder.js
+```
+
+Demonstrates: `groupNorm`, `conv2d`, `convTranspose2d`, `upsampleNearest2d`, `fft2`, `ifft2`, `sigmoid`, `silu`, `clip`, `round`, zero-dep `.ppm`/`.bmp` export, and zero-leak verification.
+
+---
+
+### 8. `08-moe-expert-router.js` — Mixture-of-Experts Top-K Token Router (`gatherQmm` + Aux Load-Balance Loss)
+
+Implements a `Qwen3-MoE` / `DeepSeek`-style sparse Mixture-of-Experts FFN (`8` 4-bit quantized SwiGLU experts, top-2 softmax router with `topK` + on-GPU `argsort` sorted token dispatch via `gatherQmm(..., { sortedIndices: true })`), verifies exact numerical parity against dense per-expert `quantizedMatmul` routing, and optimizes the Switch-Transformer auxiliary load-balancing loss via `valueAndGrad` + `stopGradient` to rebalance an overloaded expert router with `0 B` leaked Unified Memory.
+
+```bash
+node examples/08-moe-expert-router.js
+```
+
+Demonstrates: `gatherQmm` (`sortedIndices: true`), `quantize`, `quantizedMatmul`, `topK`, `argsort`, `take`, `stack`, `softmax`, `stopGradient`, `valueAndGrad`, and zero-leak verification.
+
+---
+
+### 9. `09-svd-pca-kalman.js` — SVD/PCA Embedding Compression (`768 -> 128`) & Cholesky Ridge Solver
+
+Compresses a correlated `[2000, 768]` semantic embedding corpus down to `128` dimensions (`6×` compression, `12×` in `float16`) via `linalgSvd` PCA projection while verifying `>90%` explained variance and `>=90%` `Recall@5` retrieval parity across 32 queries, then solves and verifies a ridge-regularized normal system $(X^\top X + \lambda I) W = X^\top Y$ via `linalgCholesky` and `linalgSolve` with `0 B` leaked Unified Memory.
+
+```bash
+node examples/09-svd-pca-kalman.js
+```
+
+Demonstrates: `linalgSvd`, `linalgCholesky`, `linalgSolve`, `l2Normalize`, `cosineSimilarity`, `topK`, `eye`, `linspace`, `tidy`, and zero-leak verification.
