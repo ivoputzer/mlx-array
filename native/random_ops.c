@@ -160,9 +160,7 @@ static napi_value Export_RandomSplit(napi_env env, napi_callback_info info) {
   }
 
   if (num == 2) {
-    mlx_array k0 = mlx_array_new();
-    mlx_array k1 = mlx_array_new();
-
+    mlx_array k0 = mlx_array_new(), k1 = mlx_array_new();
     pthread_mutex_lock(&g_eval_mutex);
     ResetMLXError();
     int status = mlx_random_split(&k0, &k1, key, g_gpu_stream);
@@ -180,9 +178,7 @@ static napi_value Export_RandomSplit(napi_env env, napi_callback_info info) {
       return NULL;
     }
     napi_value w1 = WrapMLXArray(env, k1);
-    if (w1 == NULL) {
-      return NULL;
-    }
+    if (w1 == NULL) return NULL;
 
     napi_value js_arr;
     napi_create_array_with_length(env, 2, &js_arr);
@@ -265,49 +261,51 @@ static napi_value Export_RandomUniform(napi_env env, napi_callback_info info) {
   return WrapMLXArray(env, out);
 }
 
-static napi_value Export_RandomNormal(napi_env env, napi_callback_info info) {
-  napi_value args[5];
-  if (!GetArgs(env, info, 5, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  const int *shape = NULL;
-  int ndim = 0;
-  if (!ExtractShapeInt32(env, args[0], &shape, &ndim, NULL)) return NULL;
-
-  mlx_dtype dtype;
-  if (!ExtractDtypeArg(env, args[1], &dtype)) return NULL;
-  if (!IsFloatRandomDtype(dtype)) {
-    return ThrowMLXError(
+static bool ExtractNormalShapeDtype(
+  napi_env env,
+  napi_value shape_val,
+  napi_value dt_val,
+  const int **out_shape,
+  int *out_ndim,
+  mlx_dtype *out_dtype
+) {
+  if (!ExtractShapeInt32(env, shape_val, out_shape, out_ndim, NULL) ||
+      !ExtractDtypeArg(env, dt_val, out_dtype)) {
+    return false;
+  }
+  if (!IsFloatRandomDtype(*out_dtype)) {
+    ThrowMLXError(
       env,
       "MLX_ERR_INVALID_DTYPE",
       "randomNormal requires a floating-point dtype (\"float16\", \"bfloat16\", or \"float32\")"
     );
+    return false;
   }
+  return true;
+}
 
-  double loc = 0.0;
-  double scale = 1.0;
-  if (napi_get_value_double(env, args[2], &loc) != napi_ok ||
-      napi_get_value_double(env, args[3], &scale) != napi_ok ||
-      !isfinite(loc) || !isfinite(scale)) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "randomNormal requires finite numeric loc and scale");
-  }
+static napi_value Export_RandomNormal(napi_env env, napi_callback_info info) {
+  napi_value args[5];
+  if (!GetArgs(env, info, 5, args) || !EnsureMetalReady(env)) return NULL;
 
+  const int *shape = NULL;
+  int ndim = 0;
+  mlx_dtype dtype;
+  float loc = 0.0f, scale = 1.0f;
   mlx_array key;
-  if (!ExtractOptionalPRNGKey(env, args[4], &key)) return NULL;
+  if (!ExtractNormalShapeDtype(env, args[0], args[1], &shape, &ndim, &dtype) ||
+      !ExtractFiniteFloatArg(env, args[2], &loc, "randomNormal requires finite numeric loc and scale") ||
+      !ExtractFiniteFloatArg(env, args[3], &scale, "randomNormal requires finite numeric loc and scale") ||
+      !ExtractOptionalPRNGKey(env, args[4], &key)) {
+    return NULL;
+  }
 
   int dummy = 0;
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
   int status = mlx_random_normal(
-    &out,
-    ndim > 0 ? shape : &dummy,
-    (size_t)ndim,
-    dtype,
-    (float)loc,
-    (float)scale,
-    key,
-    g_gpu_stream
+    &out, ndim > 0 ? shape : &dummy, (size_t)ndim, dtype, loc, scale, key, g_gpu_stream
   );
   pthread_mutex_unlock(&g_eval_mutex);
 
@@ -320,43 +318,25 @@ static napi_value Export_RandomNormal(napi_env env, napi_callback_info info) {
 
 static napi_value Export_RandomNormalBroadcast(napi_env env, napi_callback_info info) {
   napi_value args[5];
-  if (!GetArgs(env, info, 5, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 5, args) || !EnsureMetalReady(env)) return NULL;
 
   const int *shape = NULL;
   int ndim = 0;
-  if (!ExtractShapeInt32(env, args[0], &shape, &ndim, NULL)) return NULL;
-
   mlx_dtype dtype;
-  if (!ExtractDtypeArg(env, args[1], &dtype)) return NULL;
-  if (!IsFloatRandomDtype(dtype)) {
-    return ThrowMLXError(
-      env,
-      "MLX_ERR_INVALID_DTYPE",
-      "randomNormal requires a floating-point dtype (\"float16\", \"bfloat16\", or \"float32\")"
-    );
+  mlx_array loc, scale, key;
+  if (!ExtractNormalShapeDtype(env, args[0], args[1], &shape, &ndim, &dtype) ||
+      !ExtractOptionalMLXArray(env, args[2], &loc) ||
+      !ExtractOptionalMLXArray(env, args[3], &scale) ||
+      !ExtractOptionalPRNGKey(env, args[4], &key)) {
+    return NULL;
   }
-
-  mlx_array loc;
-  mlx_array scale;
-  mlx_array key;
-  if (!ExtractOptionalMLXArray(env, args[2], &loc)) return NULL;
-  if (!ExtractOptionalMLXArray(env, args[3], &scale)) return NULL;
-  if (!ExtractOptionalPRNGKey(env, args[4], &key)) return NULL;
 
   int dummy = 0;
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
   int status = mlx_random_normal_broadcast(
-    &out,
-    ndim > 0 ? shape : &dummy,
-    (size_t)ndim,
-    dtype,
-    loc,
-    scale,
-    key,
-    g_gpu_stream
+    &out, ndim > 0 ? shape : &dummy, (size_t)ndim, dtype, loc, scale, key, g_gpu_stream
   );
   pthread_mutex_unlock(&g_eval_mutex);
 
@@ -460,26 +440,32 @@ static napi_value Export_RandomRandint(napi_env env, napi_callback_info info) {
   return WrapMLXArray(env, out);
 }
 
-static napi_value Export_RandomCategorical(napi_env env, napi_callback_info info) {
-  napi_value args[3];
-  if (!GetArgs(env, info, 3, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
-
-  mlx_array logits;
-  if (!ExtractMLXArray(env, args[0], &logits)) return NULL;
-
+static bool ExtractCategoricalBase(napi_env env, const napi_value *args, mlx_array *out_logits, int *out_axis) {
+  if (!ExtractMLXArray(env, args[0], out_logits)) return false;
   int32_t axis = -1;
   if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "randomCategorical axis must be an integer");
+    ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "randomCategorical axis must be an integer");
+    return false;
   }
+  *out_axis = (int)axis;
+  return true;
+}
 
-  mlx_array key;
-  if (!ExtractOptionalPRNGKey(env, args[2], &key)) return NULL;
+static napi_value Export_RandomCategorical(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  if (!GetArgs(env, info, 3, args) || !EnsureMetalReady(env)) return NULL;
+
+  mlx_array logits, key;
+  int axis = -1;
+  if (!ExtractCategoricalBase(env, args, &logits, &axis) ||
+      !ExtractOptionalPRNGKey(env, args[2], &key)) {
+    return NULL;
+  }
 
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  int status = mlx_random_categorical(&out, logits, (int)axis, key, g_gpu_stream);
+  int status = mlx_random_categorical(&out, logits, axis, key, g_gpu_stream);
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
@@ -491,39 +477,21 @@ static napi_value Export_RandomCategorical(napi_env env, napi_callback_info info
 
 static napi_value Export_RandomCategoricalNumSamples(napi_env env, napi_callback_info info) {
   napi_value args[4];
-  if (!GetArgs(env, info, 4, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 4, args) || !EnsureMetalReady(env)) return NULL;
 
-  mlx_array logits;
-  if (!ExtractMLXArray(env, args[0], &logits)) return NULL;
-
-  int32_t axis = -1;
+  mlx_array logits, key;
+  int axis = -1;
   int32_t num_samples = 0;
-  if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "randomCategorical axis must be an integer");
-  }
+  if (!ExtractCategoricalBase(env, args, &logits, &axis)) return NULL;
   if (napi_get_value_int32(env, args[2], &num_samples) != napi_ok || num_samples < 0) {
-    return ThrowMLXError(
-      env,
-      "MLX_ERR_INVALID_ARG",
-      "randomCategorical numSamples must be a non-negative integer"
-    );
+    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "randomCategorical numSamples must be a non-negative integer");
   }
-
-  mlx_array key;
   if (!ExtractOptionalPRNGKey(env, args[3], &key)) return NULL;
 
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  int status = mlx_random_categorical_num_samples(
-    &out,
-    logits,
-    (int)axis,
-    (int)num_samples,
-    key,
-    g_gpu_stream
-  );
+  int status = mlx_random_categorical_num_samples(&out, logits, axis, (int)num_samples, key, g_gpu_stream);
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_OUT_OF_BOUNDS")) {
@@ -535,36 +503,23 @@ static napi_value Export_RandomCategoricalNumSamples(napi_env env, napi_callback
 
 static napi_value Export_RandomCategoricalShape(napi_env env, napi_callback_info info) {
   napi_value args[4];
-  if (!GetArgs(env, info, 4, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 4, args) || !EnsureMetalReady(env)) return NULL;
 
-  mlx_array logits;
-  if (!ExtractMLXArray(env, args[0], &logits)) return NULL;
-
-  int32_t axis = -1;
-  if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "randomCategorical axis must be an integer");
-  }
-
+  mlx_array logits, key;
+  int axis = -1, ndim = 0;
   const int *shape = NULL;
-  int ndim = 0;
-  if (!ExtractShapeInt32(env, args[2], &shape, &ndim, NULL)) return NULL;
-
-  mlx_array key;
-  if (!ExtractOptionalPRNGKey(env, args[3], &key)) return NULL;
+  if (!ExtractCategoricalBase(env, args, &logits, &axis) ||
+      !ExtractShapeInt32(env, args[2], &shape, &ndim, NULL) ||
+      !ExtractOptionalPRNGKey(env, args[3], &key)) {
+    return NULL;
+  }
 
   int dummy = 0;
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
   int status = mlx_random_categorical_shape(
-    &out,
-    logits,
-    (int)axis,
-    ndim > 0 ? shape : &dummy,
-    (size_t)ndim,
-    key,
-    g_gpu_stream
+    &out, logits, axis, ndim > 0 ? shape : &dummy, (size_t)ndim, key, g_gpu_stream
   );
   pthread_mutex_unlock(&g_eval_mutex);
 

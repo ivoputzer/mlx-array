@@ -227,15 +227,85 @@ napi_value WrapArrayPairObject(
   return obj;
 }
 
-napi_value DispatchUnaryArrayOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXUnaryArrayOpFn fn,
-  mlx_stream stream,
-  const char *err_code
-) {
+bool GetArgsAndData(napi_env env, napi_callback_info info, size_t expected, napi_value *args, void **out_data) {
+  size_t argc = expected;
+  if (napi_get_cb_info(env, info, &argc, args, NULL, out_data) != napi_ok || argc < expected) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to native driver");
+    return false;
+  }
+  return true;
+}
+
+bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args) {
+  return GetArgsAndData(env, info, expected, args, NULL);
+}
+
+bool ExtractInt32Tuple(napi_env env, const napi_value *vals, size_t count, int32_t *out, const char *err_msg) {
+  for (size_t i = 0; i < count; i++) {
+    if (napi_get_value_int32(env, vals[i], &out[i]) != napi_ok) {
+      ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ExtractFiniteFloatArg(napi_env env, napi_value val, float *out, const char *err_msg) {
+  napi_valuetype t;
+  double d = 0.0;
+  if (napi_typeof(env, val, &t) != napi_ok ||
+      t != napi_number ||
+      napi_get_value_double(env, val, &d) != napi_ok ||
+      !isfinite(d)) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
+    return false;
+  }
+  *out = (float)d;
+  return true;
+}
+
+bool ExtractOptionalInt32Axis(napi_env env, napi_value val, bool *out_has_axis, int *out_axis) {
+  napi_valuetype ax_type;
+  if (napi_typeof(env, val, &ax_type) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect axis argument");
+    return false;
+  }
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    *out_has_axis = false;
+    *out_axis = 0;
+    return true;
+  }
+  int32_t axis = 0;
+  if (napi_get_value_int32(env, val, &axis) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "axis must be an integer or null");
+    return false;
+  }
+  *out_has_axis = true;
+  *out_axis = (int)axis;
+  return true;
+}
+
+bool ExtractOptionalAxesArray(napi_env env, napi_value val, bool *out_has_axes, const int **out_axes, size_t *out_len) {
+  napi_valuetype ax_type;
+  if (napi_typeof(env, val, &ax_type) != napi_ok) {
+    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect axes argument");
+    return false;
+  }
+  if (ax_type == napi_null || ax_type == napi_undefined) {
+    *out_has_axes = false;
+    *out_axes = NULL;
+    *out_len = 0;
+    return true;
+  }
+  if (!ExtractRawInt32Array(env, val, out_axes, out_len)) return false;
+  *out_has_axes = true;
+  return true;
+}
+
+napi_value Export_DispatchedUnaryOp(napi_env env, napi_callback_info info) {
   napi_value args[1];
-  if (!GetArgs(env, info, 1, args) || !EnsureMetalReady(env)) return NULL;
+  const MLXUnaryOpSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 1, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
   if (!ExtractMLXArray(env, args[0], &a)) return NULL;
@@ -243,25 +313,20 @@ napi_value DispatchUnaryArrayOp(
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  int status = fn(&out, a, stream);
+  int status = spec->fn(&out, a, spec->use_cpu ? g_cpu_stream : g_gpu_stream);
   pthread_mutex_unlock(&g_eval_mutex);
 
-  if (!CheckMLXStatus(env, status, err_code)) {
+  if (!CheckMLXStatus(env, status, spec->err_code)) {
     SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
-napi_value DispatchBinaryArrayOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXBinaryArrayOpFn fn,
-  mlx_stream stream,
-  const char *err_code
-) {
+napi_value Export_DispatchedBinaryOp(napi_env env, napi_callback_info info) {
   napi_value args[2];
-  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+  const MLXBinaryOpSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 2, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a, b;
   if (!ExtractMLXArray(env, args[0], &a) || !ExtractMLXArray(env, args[1], &b)) return NULL;
@@ -269,109 +334,77 @@ napi_value DispatchBinaryArrayOp(
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  int status = fn(&out, a, b, stream);
+  int status = spec->fn(&out, a, b, spec->use_cpu ? g_cpu_stream : g_gpu_stream);
   pthread_mutex_unlock(&g_eval_mutex);
 
-  if (!CheckMLXStatus(env, status, err_code)) {
+  if (!CheckMLXStatus(env, status, spec->err_code)) {
     SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
-napi_value DispatchOptionalAxisOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXUnaryArrayOpFn flat_fn,
-  MLXAxisUnaryOpFn axis_fn,
-  const char *err_code
-) {
+napi_value Export_DispatchedOptionalAxisOp(napi_env env, napi_callback_info info) {
   napi_value args[2];
-  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+  const MLXOptionalAxisOpSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 2, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  napi_valuetype ax_type;
-  if (napi_typeof(env, args[1], &ax_type) != napi_ok) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Failed to inspect axis argument");
+  bool has_axis = false;
+  int axis = 0;
+  if (!ExtractMLXArray(env, args[0], &a) || !ExtractOptionalInt32Axis(env, args[1], &has_axis, &axis)) {
+    return NULL;
   }
 
   mlx_array out = mlx_array_new();
-  int status = 0;
-  if (ax_type == napi_null || ax_type == napi_undefined) {
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = flat_fn(&out, a, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  } else {
-    int32_t axis = 0;
-    if (napi_get_value_int32(env, args[1], &axis) != napi_ok) {
-      return ThrowMLXError(env, "MLX_ERR_OUT_OF_BOUNDS", "axis must be an integer or null");
-    }
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = axis_fn(&out, a, (int)axis, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  }
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = has_axis
+    ? spec->axis_fn(&out, a, axis, g_gpu_stream)
+    : spec->flat_fn(&out, a, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
 
-  if (!CheckMLXStatus(env, status, err_code)) {
+  if (!CheckMLXStatus(env, status, spec->err_code)) {
     SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
-napi_value DispatchOptionalAxesOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXAllAxesOpFn all_fn,
-  MLXExplicitAxesOpFn axes_fn,
-  const char *err_code
-) {
+napi_value Export_DispatchedOptionalAxesOp(napi_env env, napi_callback_info info) {
   napi_value args[2];
-  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+  const MLXOptionalAxesOpSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 2, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
-  if (!ExtractMLXArray(env, args[0], &a)) return NULL;
-
-  napi_valuetype ax_type;
-  napi_typeof(env, args[1], &ax_type);
-
-  mlx_array out = mlx_array_new();
-  int status = 0;
-  if (ax_type == napi_null || ax_type == napi_undefined) {
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = all_fn(&out, a, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  } else {
-    const int *axes = NULL;
-    size_t axes_len = 0;
-    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
-    int dummy = 0;
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = axes_fn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
+  bool has_axes = false;
+  const int *axes = NULL;
+  size_t axes_len = 0;
+  if (!ExtractMLXArray(env, args[0], &a) ||
+      !ExtractOptionalAxesArray(env, args[1], &has_axes, &axes, &axes_len)) {
+    return NULL;
   }
 
-  if (!CheckMLXStatus(env, status, err_code)) {
+  int dummy = 0;
+  mlx_array out = mlx_array_new();
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = has_axes
+    ? spec->axes_fn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, g_gpu_stream)
+    : spec->all_fn(&out, a, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
+
+  if (!CheckMLXStatus(env, status, spec->err_code)) {
     SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
 }
 
-napi_value DispatchAxesFlagOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXAllFlagOpFn all_fn,
-  MLXAxesFlagOpFn axes_fn,
-  const char *err_code
-) {
+napi_value Export_DispatchedAxesFlagOp(napi_env env, napi_callback_info info) {
   napi_value args[3];
-  if (!GetArgs(env, info, 3, args) || !EnsureMetalReady(env)) return NULL;
+  const MLXAxesFlagOpSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 3, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array a;
   if (!ExtractMLXArray(env, args[0], &a)) return NULL;
@@ -381,41 +414,25 @@ napi_value DispatchAxesFlagOp(
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Expected a boolean option flag");
   }
 
-  napi_valuetype ax_type;
-  napi_typeof(env, args[1], &ax_type);
+  bool has_axes = false;
+  const int *axes = NULL;
+  size_t axes_len = 0;
+  if (!ExtractOptionalAxesArray(env, args[1], &has_axes, &axes, &axes_len)) return NULL;
 
+  int dummy = 0;
   mlx_array out = mlx_array_new();
-  int status = 0;
-  if (ax_type == napi_null || ax_type == napi_undefined) {
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = all_fn(&out, a, flag, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  } else {
-    const int *axes = NULL;
-    size_t axes_len = 0;
-    if (!ExtractRawInt32Array(env, args[1], &axes, &axes_len)) return NULL;
-    int dummy = 0;
-    pthread_mutex_lock(&g_eval_mutex);
-    ResetMLXError();
-    status = axes_fn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, flag, g_gpu_stream);
-    pthread_mutex_unlock(&g_eval_mutex);
-  }
+  pthread_mutex_lock(&g_eval_mutex);
+  ResetMLXError();
+  int status = has_axes
+    ? spec->axes_fn(&out, a, axes_len > 0 ? axes : &dummy, axes_len, flag, g_gpu_stream)
+    : spec->all_fn(&out, a, flag, g_gpu_stream);
+  pthread_mutex_unlock(&g_eval_mutex);
 
-  if (!CheckMLXStatus(env, status, err_code)) {
+  if (!CheckMLXStatus(env, status, spec->err_code)) {
     SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
-}
-
-bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args) {
-  size_t argc = expected;
-  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < expected) {
-    ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "Insufficient arguments passed to native driver");
-    return false;
-  }
-  return true;
 }
 
 bool IsSupportedMLXArrayDtype(mlx_dtype dt) {

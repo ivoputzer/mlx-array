@@ -14,7 +14,7 @@ import {
 } from '../../lib/dtype.js'
 import { wrapNativeError } from '../../lib/errors.js'
 import { resolveFilePath } from '../../lib/io.js'
-import { installCoreDriverMocks } from './_helpers.js'
+import { assertDriverFault, assertDriverFaultFrees, installCoreDriverMocks } from './_helpers.js'
 import {
   MLXError,
   ERR_CODES,
@@ -52,10 +52,6 @@ import {
   formatMemory
 } from '../../index.js'
 
-function installBaseDriverMocks () {
-  return installCoreDriverMocks([2])
-}
-
 describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory, dtype, array, eval, io & create', () => {
   afterEach(() => {
     mock.restoreAll()
@@ -84,7 +80,7 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
   })
 
   it('covers MLXResource.dispose fault wrapping and tidy/asyncTidy callback validation & escaping', async () => {
-    const { makeHandle } = installBaseDriverMocks()
+    const { makeHandle } = installCoreDriverMocks([2])
 
     assert.throws(() => tidy(123), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
     await assert.rejects(() => asyncTidy('not-fn'), err => err instanceof MLXError && err.code === ERR_CODES.INVALID_ARG)
@@ -157,23 +153,16 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
     assert.equal(formatBytes(-5), '0 B')
     assert.equal(formatBytes(NaN), '0 B')
 
-    mock.method(driver, 'deviceInfo', () => { throw new Error('no gpu') })
-    mock.method(driver, 'memorySnapshot', () => { throw new Error('snap err') })
-    mock.method(driver, 'clearCache', () => { throw new Error('clear err') })
-    mock.method(driver, 'resetPeakMemory', () => { throw new Error('reset err') })
-    mock.method(driver, 'setCacheLimit', () => { throw new Error('cache limit err') })
-    mock.method(driver, 'setMemoryLimit', () => { throw new Error('mem limit err') })
-
-    assert.throws(() => deviceInfo(), err => err.code === ERR_CODES.NO_METAL_DEVICE)
-    assert.throws(() => memorySnapshot(), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => clearCache(), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => resetPeakMemory(), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => setCacheLimit(1024), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => setMemoryLimit(1024), err => err.code === ERR_CODES.EVAL_FAILED)
+    assertDriverFault('deviceInfo', () => deviceInfo(), ERR_CODES.NO_METAL_DEVICE)
+    assertDriverFault('memorySnapshot', () => memorySnapshot(), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('clearCache', () => clearCache(), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('resetPeakMemory', () => resetPeakMemory(), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('setCacheLimit', () => setCacheLimit(1024), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('setMemoryLimit', () => setMemoryLimit(1024), ERR_CODES.EVAL_FAILED)
   })
 
   it('covers dtype helpers, TypedArray inspection (Uint8ClampedArray, Float16Array, BigUint64Array), and MLXArray getters/faults', () => {
-    const { makeHandle } = installBaseDriverMocks()
+    const { makeHandle } = installCoreDriverMocks([2])
 
     assert.equal(resolveDType(), 'float32')
     assert.equal(resolveDTypeCode(), DTYPE_TO_CODE.float32)
@@ -219,26 +208,18 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
     assert.throws(() => astype('not-array', 'float32'), err => err.code === ERR_CODES.INVALID_RESOURCE)
 
     // Fault injection on every MLXArray getter and method
-    mock.method(driver, 'arrayShape', () => { throw new Error('shape fail') })
-    mock.method(driver, 'arrayDtype', () => { throw new Error('dtype fail') })
-    mock.method(driver, 'arraySize', () => { throw new Error('size fail') })
-    mock.method(driver, 'arrayItemsize', () => { throw new Error('itemsize fail') })
-    mock.method(driver, 'arrayNbytes', () => { throw new Error('nbytes fail') })
-    mock.method(driver, 'astype', () => { throw new Error('astype fail') })
-    mock.method(driver, 'toTypedArray', () => { throw new Error('readback fail') })
-
-    assert.throws(() => t.shape, err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => t.dtype, err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => t.size, err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => t.itemsize, err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => t.nbytes, err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => t.astype('int32'), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => t.toTypedArray(), err => err.code === ERR_CODES.EVAL_FAILED)
+    assertDriverFault('arrayShape', () => t.shape, ERR_CODES.EVAL_FAILED)
+    assertDriverFault('arrayDtype', () => t.dtype, ERR_CODES.EVAL_FAILED)
+    assertDriverFault('arraySize', () => t.size, ERR_CODES.EVAL_FAILED)
+    assertDriverFault('arrayItemsize', () => t.itemsize, ERR_CODES.EVAL_FAILED)
+    assertDriverFault('arrayNbytes', () => t.nbytes, ERR_CODES.EVAL_FAILED)
+    assertDriverFault('astype', () => t.astype('int32'), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('toTypedArray', () => t.toTypedArray(), ERR_CODES.EVAL_FAILED)
     t.dispose()
   })
 
   it('covers evalSync & evalAsync option prototypes, AbortSignal reason variants, worker errors, and sync throws', async () => {
-    const { makeHandle } = installBaseDriverMocks()
+    const { makeHandle } = installCoreDriverMocks([2])
     const t = new MLXArray(makeHandle([2]))
 
     // evalSync driver fault
@@ -296,7 +277,7 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
   })
 
   it('covers io.js path expansion (~), disposeAll container types, and sync/async driver errors', async () => {
-    const { makeHandle } = installBaseDriverMocks()
+    const { makeHandle } = installCoreDriverMocks([2])
 
     assert.equal(resolveFilePath('~', 'loadNpy'), os.homedir())
     assert.equal(resolveFilePath('~/weights.npy', 'loadNpy'), path.resolve(os.homedir(), 'weights.npy'))
@@ -392,7 +373,7 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
   })
 
   it('covers create.js coercions, TypedArray reinterpretations, zero-copy validation, and driver fault cleanup', () => {
-    const { freed } = installBaseDriverMocks()
+    const { freed } = installCoreDriverMocks([2])
 
     // extractDTypeOption branches: string, {} without dtype, invalid numeric option
     zeros([2], 'int32').dispose()
@@ -492,41 +473,21 @@ describe('v0.6 fault injection & edge cases: core errors, resource, tidy, memory
     fromBufferZeroCopy(new Uint8Array(2), { dtype: 'bool' }).dispose()
 
     // Driver fault injection across every create.js entry point (verifying tempRef freed in full()!)
-    mock.method(driver, 'full', () => { throw new Error('full fail') })
-    assert.throws(() => full([2], fillTensor), err => err.code === ERR_CODES.EVAL_FAILED)
-    const freedBefore = freed.size
-    assert.throws(() => full([2], 99), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.equal(freed.size, freedBefore + 1, 'temporary scalar handle must be freed when driver.full throws')
+    assertDriverFault('full', () => full([2], fillTensor), ERR_CODES.EVAL_FAILED)
+    assertDriverFaultFrees(freed, 1, 'full', () => full([2], 99), ERR_CODES.EVAL_FAILED)
     fillTensor.dispose()
 
-    mock.method(driver, 'fromScalarFloat', () => { throw new Error('scalar fail') })
-    assert.throws(() => scalar(1.0), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'fromTypedArray', () => { throw new Error('fromTypedArray fail') })
-    assert.throws(() => array(1.0, [1]), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => array(new Float64Array([1]), { dtype: 'float32' }), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => array(new Float32Array([1])), err => err.code === ERR_CODES.EVAL_FAILED)
-    assert.throws(() => array([1, 2]), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'zeros', () => { throw new Error('zeros fail') })
-    assert.throws(() => zeros([2]), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'ones', () => { throw new Error('ones fail') })
-    assert.throws(() => ones([2]), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'arange', () => { throw new Error('arange fail') })
-    assert.throws(() => arange(4), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'linspace', () => { throw new Error('linspace fail') })
-    assert.throws(() => linspace(0, 1, 5), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'eye', () => { throw new Error('eye fail') })
-    assert.throws(() => eye(2), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'allocateAlignedBuffer', () => { throw new Error('alloc fail') })
-    assert.throws(() => createAlignedBuffer(64), err => err.code === ERR_CODES.EVAL_FAILED)
-
-    mock.method(driver, 'fromBufferZeroCopy', () => { throw new Error('zc fail') })
-    assert.throws(() => fromBufferZeroCopy(new Float32Array(2)), err => err.code === ERR_CODES.EVAL_FAILED)
+    assertDriverFault('fromScalarFloat', () => scalar(1.0), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('fromTypedArray', () => array(1.0, [1]), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('fromTypedArray', () => array(new Float64Array([1]), { dtype: 'float32' }), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('fromTypedArray', () => array(new Float32Array([1])), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('fromTypedArray', () => array([1, 2]), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('zeros', () => zeros([2]), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('ones', () => ones([2]), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('arange', () => arange(4), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('linspace', () => linspace(0, 1, 5), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('eye', () => eye(2), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('allocateAlignedBuffer', () => createAlignedBuffer(64), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('fromBufferZeroCopy', () => fromBufferZeroCopy(new Float32Array(2)), ERR_CODES.EVAL_FAILED)
   })
 })

@@ -1,9 +1,8 @@
 import { describe, it, mock, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import driver from '../../driver.js'
 import { DTYPE_TO_CODE } from '../../lib/dtype.js'
 import { normalizeAxes, normalizeAxis } from '../../lib/ops.js'
-import { installCoreDriverMocks } from './_helpers.js'
+import { assertDriverFault, assertDriverFaultFrees, installCoreDriverMocks } from './_helpers.js'
 import {
   ERR_CODES,
   MLXArray,
@@ -51,58 +50,13 @@ import {
   prepareImageTensor
 } from '../../index.js'
 
-function installOpsAndNnMocks () {
-  const { freed, makeHandle } = installCoreDriverMocks([2, 2])
-
-  // Shape & view ops
-  mock.method(driver, 'flatten', h => makeHandle([h.shape.reduce((a, b) => a * b, 1)]))
-  mock.method(driver, 'squeeze', () => makeHandle([2]))
-  mock.method(driver, 'expandDims', (h, axes) => {
-    const out = [...h.shape]
-    for (const ax of axes) out.splice(ax, 0, 1)
-    return makeHandle(out)
-  })
-  mock.method(driver, 'slice', (_h, start, stop) =>
-    makeHandle(Array.from(start, (s, i) => Math.max(1, Math.abs(stop[i] - s))))
-  )
-  mock.method(driver, 'take', (_h, idx) => makeHandle(idx.shape))
-  mock.method(driver, 'concat', (refs, axis) => makeHandle(axis === null ? [4] : refs[0].shape))
-  mock.method(driver, 'stack', refs => makeHandle([refs.length, ...refs[0].shape]))
-  mock.method(driver, 'splitEqual', (h, n) => Array.from({ length: n }, () => makeHandle(h.shape)))
-  mock.method(driver, 'splitSections', (h, idx) => Array.from({ length: idx.length + 1 }, () => makeHandle(h.shape)))
-
-  for (const key of ['sum', 'mean', 'min', 'max', 'logsumexp', 'variance', 'std', 'norm']) {
-    mock.method(driver, key, (h, ...rest) => {
-      const keepDims = Boolean(rest[rest.length - 1] === true || (key === 'variance' || key === 'std' ? rest[1] : false))
-      return makeHandle(keepDims ? h.shape.map(() => 1) : [1])
-    })
-  }
-  mock.method(driver, 'argmax', () => makeHandle([], DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'argmin', () => makeHandle([], DTYPE_TO_CODE.uint32))
-
-  // NN primitives
-  mock.method(driver, 'matmul', (a, b) => {
-    if (a.shape.length === 1 && b.shape.length === 1) return makeHandle([])
-    if (a.shape.length === 2 && b.shape.length === 1) return makeHandle([a.shape[0]])
-    return makeHandle([a.shape[0], b.shape[b.shape.length - 1]])
-  })
-  mock.method(driver, 'softmax', h => makeHandle(h.shape))
-  mock.method(driver, 'logSoftmax', h => makeHandle(h.shape))
-  mock.method(driver, 'topK', (_h, k) => ({
-    values: makeHandle([k]),
-    indices: makeHandle([k], DTYPE_TO_CODE.uint32)
-  }))
-
-  return { freed, makeHandle }
-}
-
 describe('v0.6 fault injection & edge cases: lib/ops.js & lib/nn.js prototype methods & validation', () => {
   afterEach(() => {
     mock.restoreAll()
   })
 
   it('covers every MLXArray.prototype chainable method and .T getter', () => {
-    const { makeHandle } = installOpsAndNnMocks()
+    const { makeHandle } = installCoreDriverMocks([2, 2])
     tidy(() => {
       const x = new MLXArray(makeHandle([2, 2]))
       const y = new MLXArray(makeHandle([2, 2]))
@@ -133,7 +87,7 @@ describe('v0.6 fault injection & edge cases: lib/ops.js & lib/nn.js prototype me
   })
 
   it('covers shape/view edge cases, TypedArray index coercions, and peer scalar dtype inference', () => {
-    const { freed, makeHandle } = installOpsAndNnMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([2, 2])
 
     // normalizeAxis & normalizeAxes defaults and 0D scalar behavior
     assert.equal(normalizeAxis(0, 0), 0)
@@ -236,66 +190,46 @@ describe('v0.6 fault injection & edge cases: lib/ops.js & lib/nn.js prototype me
   })
 
   it('covers driver fault injection across every lib/ops.js operation and finally temporary disposal', () => {
-    const { freed, makeHandle } = installOpsAndNnMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([2, 2])
     const s0 = new MLXArray(makeHandle([]))
     const a = new MLXArray(makeHandle([2, 2]))
     const sq = new MLXArray(makeHandle([2, 1]))
 
-    const fault = (method, fn, expectedCode) => {
-      const m = mock.method(driver, method, () => { throw new Error(`${method} fault`) })
-      try {
-        assert.throws(fn, err => err.code === expectedCode)
-      } finally {
-        m.mock.restore()
-      }
-    }
-
-    fault('reshape', () => reshape(a, [4]), ERR_CODES.SHAPE_MISMATCH)
-    fault('flatten', () => flatten(s0), ERR_CODES.OUT_OF_BOUNDS)
-    fault('flatten', () => flatten(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('squeeze', () => squeeze(sq), ERR_CODES.SHAPE_MISMATCH)
-    fault('squeeze', () => squeeze(sq, 1), ERR_CODES.SHAPE_MISMATCH)
-    fault('expandDims', () => expandDims(a, 0), ERR_CODES.OUT_OF_BOUNDS)
-    fault('transpose', () => transpose(a), ERR_CODES.SHAPE_MISMATCH)
-    fault('transpose', () => transpose(a, [1, 0]), ERR_CODES.SHAPE_MISMATCH)
-    fault('broadcastTo', () => broadcastTo(sq, [2, 2]), ERR_CODES.SHAPE_MISMATCH)
-    fault('contiguous', () => contiguous(a), ERR_CODES.EVAL_FAILED)
-    fault('slice', () => slice(a, [0, 0], [1, 1]), ERR_CODES.OUT_OF_BOUNDS)
-    fault('concat', () => concat([a, a], { axis: null }), ERR_CODES.SHAPE_MISMATCH)
-    fault('concat', () => concat([a, a], null), ERR_CODES.SHAPE_MISMATCH)
-    fault('concat', () => concat([a, a], 0), ERR_CODES.SHAPE_MISMATCH)
-    fault('stack', () => stack([a, a], 0), ERR_CODES.SHAPE_MISMATCH)
-    fault('splitEqual', () => split(a, 2, 0), ERR_CODES.SHAPE_MISMATCH)
-    fault('splitSections', () => split(a, [1], 0), ERR_CODES.SHAPE_MISMATCH)
-    fault('neg', () => neg(a), ERR_CODES.EVAL_FAILED)
-    fault('round', () => round(a, 1), ERR_CODES.EVAL_FAILED)
-    fault('sum', () => sum(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('mean', () => mean(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('min', () => min(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('max', () => max(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('logsumexp', () => logsumexp(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('variance', () => variance(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('std', () => std(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('norm', () => norm(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('argmax', () => argmax(a), ERR_CODES.OUT_OF_BOUNDS)
-    fault('argmin', () => argmin(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('reshape', () => reshape(a, [4]), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('flatten', () => flatten(s0), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('flatten', () => flatten(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('squeeze', () => squeeze(sq), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('squeeze', () => squeeze(sq, 1), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('expandDims', () => expandDims(a, 0), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('transpose', () => transpose(a), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('transpose', () => transpose(a, [1, 0]), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('broadcastTo', () => broadcastTo(sq, [2, 2]), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('contiguous', () => contiguous(a), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('slice', () => slice(a, [0, 0], [1, 1]), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('concat', () => concat([a, a], { axis: null }), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('concat', () => concat([a, a], null), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('concat', () => concat([a, a], 0), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('stack', () => stack([a, a], 0), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('splitEqual', () => split(a, 2, 0), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('splitSections', () => split(a, [1], 0), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFault('neg', () => neg(a), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('round', () => round(a, 1), ERR_CODES.EVAL_FAILED)
+    assertDriverFault('sum', () => sum(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('mean', () => mean(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('min', () => min(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('max', () => max(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('logsumexp', () => logsumexp(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('variance', () => variance(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('std', () => std(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('norm', () => norm(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('argmax', () => argmax(a), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFault('argmin', () => argmin(a), ERR_CODES.OUT_OF_BOUNDS)
 
     // Faults with owned temporary handles must dispose every temporary in finally
-    let fBefore = freed.size
-    fault('take', () => take(a, [0], 0), ERR_CODES.OUT_OF_BOUNDS)
-    assert.equal(freed.size, fBefore + 1)
-
-    fBefore = freed.size
-    fault('add', () => add(1, 2), ERR_CODES.SHAPE_MISMATCH)
-    assert.equal(freed.size, fBefore + 2)
-
-    fBefore = freed.size
-    fault('where', () => where(true, 1, 2), ERR_CODES.SHAPE_MISMATCH)
-    assert.equal(freed.size, fBefore + 3)
-
-    fBefore = freed.size
-    fault('clip', () => clip(a, 0, 1), ERR_CODES.SHAPE_MISMATCH)
-    assert.equal(freed.size, fBefore + 2)
+    assertDriverFaultFrees(freed, 1, 'take', () => take(a, [0], 0), ERR_CODES.OUT_OF_BOUNDS)
+    assertDriverFaultFrees(freed, 2, 'add', () => add(1, 2), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFaultFrees(freed, 3, 'where', () => where(true, 1, 2), ERR_CODES.SHAPE_MISMATCH)
+    assertDriverFaultFrees(freed, 2, 'clip', () => clip(a, 0, 1), ERR_CODES.SHAPE_MISMATCH)
 
     s0.dispose()
     a.dispose()
@@ -303,7 +237,7 @@ describe('v0.6 fault injection & edge cases: lib/ops.js & lib/nn.js prototype me
   })
 
   it('covers every branch and driver fault in lib/nn.js (softmax, topK, cosineSimilarity, meanPool, clsPool, prepareImageTensor)', () => {
-    const { makeHandle } = installOpsAndNnMocks()
+    const { makeHandle } = installCoreDriverMocks([2, 2])
 
     tidy(() => {
       const s0 = new MLXArray(makeHandle([]))
@@ -379,21 +313,10 @@ describe('v0.6 fault injection & edge cases: lib/ops.js & lib/nn.js prototype me
       assert.throws(() => prepareImageTensor(new Uint8Array(2 * 2 * 1), { width: 2, height: 2, channels: 3 }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
 
       // Driver fault injection on matmul, softmax, logSoftmax, topK
-      const mMat = mock.method(driver, 'matmul', () => { throw new Error('matmul err') })
-      assert.throws(() => matmul(m2, new MLXArray(makeHandle([4, 2]))), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mMat.mock.restore()
-
-      const mSoft = mock.method(driver, 'softmax', () => { throw new Error('softmax err') })
-      assert.throws(() => softmax(m2), err => err.code === ERR_CODES.OUT_OF_BOUNDS)
-      mSoft.mock.restore()
-
-      const mLogSoft = mock.method(driver, 'logSoftmax', () => { throw new Error('logSoftmax err') })
-      assert.throws(() => logSoftmax(m2), err => err.code === ERR_CODES.OUT_OF_BOUNDS)
-      mLogSoft.mock.restore()
-
-      const mTop = mock.method(driver, 'topK', () => { throw new Error('topK err') })
-      assert.throws(() => topK(m2, 1), err => err.code === ERR_CODES.OUT_OF_BOUNDS)
-      mTop.mock.restore()
+      assertDriverFault('matmul', () => matmul(m2, new MLXArray(makeHandle([4, 2]))), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFault('softmax', () => softmax(m2), ERR_CODES.OUT_OF_BOUNDS)
+      assertDriverFault('logSoftmax', () => logSoftmax(m2), ERR_CODES.OUT_OF_BOUNDS)
+      assertDriverFault('topK', () => topK(m2, 1), ERR_CODES.OUT_OF_BOUNDS)
     })
   })
 })

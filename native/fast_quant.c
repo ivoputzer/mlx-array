@@ -1,23 +1,16 @@
 #include "bridge.h"
 
 typedef int (*MLXTriOpFn)(mlx_array *res, const mlx_array x, int k, const mlx_stream s);
+typedef struct {
+  MLXTriOpFn fn;
+} TriOpSpec;
 
-static bool ExtractFiniteFloatArg(
-  napi_env env,
-  napi_value val,
-  float *out,
-  const char *err_msg
-) {
-  napi_valuetype t;
-  double d = 0.0;
-  if (napi_typeof(env, val, &t) != napi_ok ||
-      t != napi_number ||
-      napi_get_value_double(env, val, &d) != napi_ok ||
-      !isfinite(d)) {
+static bool ExtractPositiveFiniteFloatArg(napi_env env, napi_value val, float *out, const char *err_msg) {
+  if (!ExtractFiniteFloatArg(env, val, out, err_msg)) return false;
+  if (*out <= 0.0f) {
     ThrowMLXError(env, "MLX_ERR_INVALID_ARG", err_msg);
     return false;
   }
-  *out = (float)d;
   return true;
 }
 
@@ -47,20 +40,26 @@ static bool ExtractOptionalIntArg(
   return true;
 }
 
-static bool ExtractSafeModeString(
+static bool ExtractQuantArgs(
   napi_env env,
-  napi_value val,
-  char *buf,
-  size_t buf_size,
-  const char *default_str,
-  const char *err_msg
+  napi_value gs_val,
+  napi_value bits_val,
+  napi_value mode_val,
+  mlx_optional_int *out_gs,
+  mlx_optional_int *out_bits,
+  char *mode_buf,
+  size_t mode_size
 ) {
-  return ExtractUTF8FixedNoNul(env, val, true, default_str, false, buf, buf_size, err_msg);
+  return
+    ExtractOptionalIntArg(env, gs_val, out_gs, "groupSize must be a positive integer") &&
+    ExtractOptionalIntArg(env, bits_val, out_bits, "bits must be a positive integer") &&
+    ExtractUTF8FixedNoNul(env, mode_val, true, "affine", false, mode_buf, mode_size, "mode must be a supported quantization mode string");
 }
 
-static napi_value RunTriOp(napi_env env, napi_callback_info info, MLXTriOpFn fn) {
+static napi_value Export_DispatchedTriOp(napi_env env, napi_callback_info info) {
   napi_value args[2];
-  if (!GetArgs(env, info, 2, args) || !EnsureMetalReady(env)) return NULL;
+  const TriOpSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 2, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array x;
   if (!ExtractMLXArray(env, args[0], &x)) return NULL;
@@ -72,7 +71,7 @@ static napi_value RunTriOp(napi_env env, napi_callback_info info, MLXTriOpFn fn)
 
   mlx_array out = mlx_array_new();
   pthread_mutex_lock(&g_eval_mutex);
-  int status = fn(&out, x, (int)k, g_gpu_stream);
+  int status = spec->fn(&out, x, (int)k, g_gpu_stream);
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
@@ -82,43 +81,17 @@ static napi_value RunTriOp(napi_env env, napi_callback_info info, MLXTriOpFn fn)
   return WrapMLXArray(env, out);
 }
 
-static napi_value Export_Sigmoid(napi_env env, napi_callback_info info) {
-  return DispatchUnaryArrayOp(env, info, mlx_sigmoid, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
-}
-
-static napi_value Export_Tanh(napi_env env, napi_callback_info info) {
-  return DispatchUnaryArrayOp(env, info, mlx_tanh, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
-}
-
-static napi_value Export_Erf(napi_env env, napi_callback_info info) {
-  return DispatchUnaryArrayOp(env, info, mlx_erf, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
-}
-
-static napi_value Export_Tril(napi_env env, napi_callback_info info) {
-  return RunTriOp(env, info, mlx_tril);
-}
-
-static napi_value Export_Triu(napi_env env, napi_callback_info info) {
-  return RunTriOp(env, info, mlx_triu);
-}
-
 static napi_value Export_FastRmsNorm(napi_env env, napi_callback_info info) {
   napi_value args[3];
-  if (!GetArgs(env, info, 3, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 3, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array x;
-  if (!ExtractMLXArray(env, args[0], &x)) return NULL;
-
   mlx_array weight = mlx_array_new();
-  if (!ExtractOptionalMLXArray(env, args[1], &weight)) return NULL;
-
   float eps = 1e-5f;
-  if (!ExtractFiniteFloatArg(env, args[2], &eps, "fastRmsNorm eps must be a positive finite number")) {
+  if (!ExtractMLXArray(env, args[0], &x) ||
+      !ExtractOptionalMLXArray(env, args[1], &weight) ||
+      !ExtractPositiveFiniteFloatArg(env, args[2], &eps, "fastRmsNorm eps must be a positive finite number")) {
     return NULL;
-  }
-  if (eps <= 0.0f) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "fastRmsNorm eps must be a positive finite number");
   }
 
   mlx_array out = mlx_array_new();
@@ -127,7 +100,7 @@ static napi_value Export_FastRmsNorm(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
@@ -135,24 +108,17 @@ static napi_value Export_FastRmsNorm(napi_env env, napi_callback_info info) {
 
 static napi_value Export_FastLayerNorm(napi_env env, napi_callback_info info) {
   napi_value args[4];
-  if (!GetArgs(env, info, 4, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 4, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array x;
-  if (!ExtractMLXArray(env, args[0], &x)) return NULL;
-
   mlx_array weight = mlx_array_new();
-  if (!ExtractOptionalMLXArray(env, args[1], &weight)) return NULL;
-
   mlx_array bias = mlx_array_new();
-  if (!ExtractOptionalMLXArray(env, args[2], &bias)) return NULL;
-
   float eps = 1e-5f;
-  if (!ExtractFiniteFloatArg(env, args[3], &eps, "fastLayerNorm eps must be a positive finite number")) {
+  if (!ExtractMLXArray(env, args[0], &x) ||
+      !ExtractOptionalMLXArray(env, args[1], &weight) ||
+      !ExtractOptionalMLXArray(env, args[2], &bias) ||
+      !ExtractPositiveFiniteFloatArg(env, args[3], &eps, "fastLayerNorm eps must be a positive finite number")) {
     return NULL;
-  }
-  if (eps <= 0.0f) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "fastLayerNorm eps must be a positive finite number");
   }
 
   mlx_array out = mlx_array_new();
@@ -161,7 +127,7 @@ static napi_value Export_FastLayerNorm(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
@@ -195,14 +161,9 @@ static napi_value Export_FastRope(napi_env env, napi_callback_info info) {
 
   mlx_optional_float opt_base = { 0.0f, false };
   if (base_type != napi_null && base_type != napi_undefined) {
-    float base_val = 0.0f;
-    if (!ExtractFiniteFloatArg(env, args[3], &base_val, "fastRope base must be a positive finite number")) {
+    if (!ExtractPositiveFiniteFloatArg(env, args[3], &opt_base.value, "fastRope base must be a positive finite number")) {
       return NULL;
     }
-    if (base_val <= 0.0f) {
-      return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "fastRope base must be a positive finite number");
-    }
-    opt_base.value = base_val;
     opt_base.has_value = true;
   }
 
@@ -214,11 +175,8 @@ static napi_value Export_FastRope(napi_env env, napi_callback_info info) {
   }
 
   float scale = 1.0f;
-  if (!ExtractFiniteFloatArg(env, args[4], &scale, "fastRope scale must be a positive finite number")) {
+  if (!ExtractPositiveFiniteFloatArg(env, args[4], &scale, "fastRope scale must be a positive finite number")) {
     return NULL;
-  }
-  if (scale <= 0.0f) {
-    return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "fastRope scale must be a positive finite number");
   }
 
   napi_valuetype off_type;
@@ -312,12 +270,14 @@ static napi_value Export_FastScaledDotProductAttention(napi_env env, napi_callba
   }
 
   char mask_mode[16] = "";
-  if (!ExtractSafeModeString(
+  if (!ExtractUTF8FixedNoNul(
     env,
     args[4],
+    true,
+    "",
+    false,
     mask_mode,
     sizeof(mask_mode),
-    "",
     "fastScaledDotProductAttention maskMode must be '', 'causal', or 'array'"
   )) {
     return NULL;
@@ -378,31 +338,13 @@ static napi_value Export_FastScaledDotProductAttention(napi_env env, napi_callba
 
 static napi_value Export_Quantize(napi_env env, napi_callback_info info) {
   napi_value args[4];
-  if (!GetArgs(env, info, 4, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 4, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array w;
-  if (!ExtractMLXArray(env, args[0], &w)) return NULL;
-
-  mlx_optional_int opt_gs = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[1], &opt_gs, "quantize groupSize must be a positive integer")) {
-    return NULL;
-  }
-
-  mlx_optional_int opt_bits = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[2], &opt_bits, "quantize bits must be a positive integer")) {
-    return NULL;
-  }
-
+  mlx_optional_int opt_gs = { 0, false }, opt_bits = { 0, false };
   char mode[16] = "affine";
-  if (!ExtractSafeModeString(
-    env,
-    args[3],
-    mode,
-    sizeof(mode),
-    "affine",
-    "quantize mode must be a supported quantization mode string"
-  )) {
+  if (!ExtractMLXArray(env, args[0], &w) ||
+      !ExtractQuantArgs(env, args[1], args[2], args[3], &opt_gs, &opt_bits, mode, sizeof(mode))) {
     return NULL;
   }
 
@@ -422,23 +364,15 @@ static napi_value Export_Quantize(napi_env env, napi_callback_info info) {
 
 static napi_value Export_Dequantize(napi_env env, napi_callback_info info) {
   napi_value args[7];
-  if (!GetArgs(env, info, 7, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 7, args) || !EnsureMetalReady(env)) return NULL;
 
-  mlx_array w, scales;
-  if (!ExtractMLXArray(env, args[0], &w)) return NULL;
-  if (!ExtractMLXArray(env, args[1], &scales)) return NULL;
-
-  mlx_array biases = mlx_array_new();
-  if (!ExtractOptionalMLXArray(env, args[2], &biases)) return NULL;
-
-  mlx_optional_int opt_gs = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[3], &opt_gs, "dequantize groupSize must be a positive integer")) {
-    return NULL;
-  }
-
-  mlx_optional_int opt_bits = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[4], &opt_bits, "dequantize bits must be a positive integer")) {
+  mlx_array w, scales, biases = mlx_array_new();
+  mlx_optional_int opt_gs = { 0, false }, opt_bits = { 0, false };
+  char mode[16] = "affine";
+  if (!ExtractMLXArray(env, args[0], &w) ||
+      !ExtractMLXArray(env, args[1], &scales) ||
+      !ExtractOptionalMLXArray(env, args[2], &biases) ||
+      !ExtractQuantArgs(env, args[3], args[4], args[6], &opt_gs, &opt_bits, mode, sizeof(mode))) {
     return NULL;
   }
 
@@ -462,38 +396,17 @@ static napi_value Export_Dequantize(napi_env env, napi_callback_info info) {
     opt_dtype.has_value = true;
   }
 
-  char mode[16] = "affine";
-  if (!ExtractSafeModeString(
-    env,
-    args[6],
-    mode,
-    sizeof(mode),
-    "affine",
-    "dequantize mode must be a supported quantization mode string"
-  )) {
-    return NULL;
-  }
-
   mlx_array global_scale = mlx_array_new();
   mlx_array out = mlx_array_new();
 
   pthread_mutex_lock(&g_eval_mutex);
   int status = mlx_dequantize(
-    &out,
-    w,
-    scales,
-    biases,
-    opt_gs,
-    opt_bits,
-    mode,
-    global_scale,
-    opt_dtype,
-    g_gpu_stream
+    &out, w, scales, biases, opt_gs, opt_bits, mode, global_scale, opt_dtype, g_gpu_stream
   );
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
@@ -501,63 +414,36 @@ static napi_value Export_Dequantize(napi_env env, napi_callback_info info) {
 
 static napi_value Export_QuantizedMatmul(napi_env env, napi_callback_info info) {
   napi_value args[8];
-  if (!GetArgs(env, info, 8, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 8, args) || !EnsureMetalReady(env)) return NULL;
 
-  mlx_array x, w, scales;
-  if (!ExtractMLXArray(env, args[0], &x)) return NULL;
-  if (!ExtractMLXArray(env, args[1], &w)) return NULL;
-  if (!ExtractMLXArray(env, args[2], &scales)) return NULL;
-
-  mlx_array biases = mlx_array_new();
-  if (!ExtractOptionalMLXArray(env, args[3], &biases)) return NULL;
+  mlx_array x, w, scales, biases = mlx_array_new();
+  if (!ExtractMLXArray(env, args[0], &x) ||
+      !ExtractMLXArray(env, args[1], &w) ||
+      !ExtractMLXArray(env, args[2], &scales) ||
+      !ExtractOptionalMLXArray(env, args[3], &biases)) {
+    return NULL;
+  }
 
   bool transpose = true;
   if (napi_get_value_bool(env, args[4], &transpose) != napi_ok) {
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "quantizedMatmul transpose must be a boolean");
   }
 
-  mlx_optional_int opt_gs = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[5], &opt_gs, "quantizedMatmul groupSize must be a positive integer")) {
-    return NULL;
-  }
-
-  mlx_optional_int opt_bits = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[6], &opt_bits, "quantizedMatmul bits must be a positive integer")) {
-    return NULL;
-  }
-
+  mlx_optional_int opt_gs = { 0, false }, opt_bits = { 0, false };
   char mode[16] = "affine";
-  if (!ExtractSafeModeString(
-    env,
-    args[7],
-    mode,
-    sizeof(mode),
-    "affine",
-    "quantizedMatmul mode must be a supported quantization mode string"
-  )) {
+  if (!ExtractQuantArgs(env, args[5], args[6], args[7], &opt_gs, &opt_bits, mode, sizeof(mode))) {
     return NULL;
   }
 
   mlx_array out = mlx_array_new();
-
   pthread_mutex_lock(&g_eval_mutex);
   int status = mlx_quantized_matmul(
-    &out,
-    x,
-    w,
-    scales,
-    biases,
-    transpose,
-    opt_gs,
-    opt_bits,
-    mode,
-    g_gpu_stream
+    &out, x, w, scales, biases, transpose, opt_gs, opt_bits, mode, g_gpu_stream
   );
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
@@ -565,52 +451,30 @@ static napi_value Export_QuantizedMatmul(napi_env env, napi_callback_info info) 
 
 static napi_value Export_GatherQmm(napi_env env, napi_callback_info info) {
   napi_value args[12];
-  if (!GetArgs(env, info, 12, args)) return NULL;
-  if (!EnsureMetalReady(env)) return NULL;
+  if (!GetArgs(env, info, 12, args) || !EnsureMetalReady(env)) return NULL;
 
   mlx_array x, w, scales;
-  if (!ExtractMLXArray(env, args[0], &x)) return NULL;
-  if (!ExtractMLXArray(env, args[1], &w)) return NULL;
-  if (!ExtractMLXArray(env, args[2], &scales)) return NULL;
-
-  mlx_array biases = { NULL };
-  if (!ExtractOptionalMLXArray(env, args[3], &biases)) return NULL;
-
-  mlx_array lhs_indices = { NULL };
-  if (!ExtractOptionalMLXArray(env, args[4], &lhs_indices)) return NULL;
-
-  mlx_array rhs_indices = { NULL };
-  if (!ExtractOptionalMLXArray(env, args[5], &rhs_indices)) return NULL;
+  mlx_array biases = { NULL }, lhs_indices = { NULL }, rhs_indices = { NULL }, global_scale = { NULL };
+  if (!ExtractMLXArray(env, args[0], &x) ||
+      !ExtractMLXArray(env, args[1], &w) ||
+      !ExtractMLXArray(env, args[2], &scales) ||
+      !ExtractOptionalMLXArray(env, args[3], &biases) ||
+      !ExtractOptionalMLXArray(env, args[4], &lhs_indices) ||
+      !ExtractOptionalMLXArray(env, args[5], &rhs_indices)) {
+    return NULL;
+  }
 
   bool transpose = true;
   if (napi_get_value_bool(env, args[6], &transpose) != napi_ok) {
     return ThrowMLXError(env, "MLX_ERR_INVALID_ARG", "gatherQmm transpose must be a boolean");
   }
 
-  mlx_optional_int opt_gs = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[7], &opt_gs, "gatherQmm groupSize must be a positive integer")) {
-    return NULL;
-  }
-
-  mlx_optional_int opt_bits = { 0, false };
-  if (!ExtractOptionalIntArg(env, args[8], &opt_bits, "gatherQmm bits must be a positive integer")) {
-    return NULL;
-  }
-
+  mlx_optional_int opt_gs = { 0, false }, opt_bits = { 0, false };
   char mode[16] = "affine";
-  if (!ExtractSafeModeString(
-    env,
-    args[9],
-    mode,
-    sizeof(mode),
-    "affine",
-    "gatherQmm mode must be a supported quantization mode string"
-  )) {
+  if (!ExtractQuantArgs(env, args[7], args[8], args[9], &opt_gs, &opt_bits, mode, sizeof(mode)) ||
+      !ExtractOptionalMLXArray(env, args[10], &global_scale)) {
     return NULL;
   }
-
-  mlx_array global_scale = { NULL };
-  if (!ExtractOptionalMLXArray(env, args[10], &global_scale)) return NULL;
 
   bool sorted_indices = false;
   if (napi_get_value_bool(env, args[11], &sorted_indices) != napi_ok) {
@@ -618,29 +482,16 @@ static napi_value Export_GatherQmm(napi_env env, napi_callback_info info) {
   }
 
   mlx_array out = mlx_array_new();
-
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
   int status = mlx_gather_qmm(
-    &out,
-    x,
-    w,
-    scales,
-    biases,
-    lhs_indices,
-    rhs_indices,
-    transpose,
-    opt_gs,
-    opt_bits,
-    mode,
-    global_scale,
-    sorted_indices,
-    g_gpu_stream
+    &out, x, w, scales, biases, lhs_indices, rhs_indices,
+    transpose, opt_gs, opt_bits, mode, global_scale, sorted_indices, g_gpu_stream
   );
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_SHAPE_MISMATCH")) {
-    if (out.ctx != NULL) mlx_array_free(out);
+    SafeFreeArray(&out);
     return NULL;
   }
   return WrapMLXArray(env, out);
@@ -1055,12 +906,20 @@ cleanup:
 }
 
 napi_status RegisterFastQuantExports(napi_env env, napi_value exports) {
+  static const MLXUnaryOpSpec kFastUnary[] = {
+    { mlx_sigmoid, false, "MLX_ERR_EVAL_FAILED" },
+    { mlx_tanh, false, "MLX_ERR_EVAL_FAILED" },
+    { mlx_erf, false, "MLX_ERR_EVAL_FAILED" }
+  };
+  static const TriOpSpec kTrilSpec = { mlx_tril };
+  static const TriOpSpec kTriuSpec = { mlx_triu };
+
   napi_property_descriptor desc[] = {
-    MLX_METHOD("sigmoid", Export_Sigmoid),
-    MLX_METHOD("tanh", Export_Tanh),
-    MLX_METHOD("erf", Export_Erf),
-    MLX_METHOD("tril", Export_Tril),
-    MLX_METHOD("triu", Export_Triu),
+    MLX_METHOD_DATA("sigmoid", Export_DispatchedUnaryOp, &kFastUnary[0]),
+    MLX_METHOD_DATA("tanh", Export_DispatchedUnaryOp, &kFastUnary[1]),
+    MLX_METHOD_DATA("erf", Export_DispatchedUnaryOp, &kFastUnary[2]),
+    MLX_METHOD_DATA("tril", Export_DispatchedTriOp, &kTrilSpec),
+    MLX_METHOD_DATA("triu", Export_DispatchedTriOp, &kTriuSpec),
     MLX_METHOD("fastRmsNorm", Export_FastRmsNorm),
     MLX_METHOD("fastLayerNorm", Export_FastLayerNorm),
     MLX_METHOD("fastRope", Export_FastRope),

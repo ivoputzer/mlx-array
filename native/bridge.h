@@ -81,6 +81,36 @@ typedef int (*MLXExplicitAxesOpFn)(mlx_array *res, const mlx_array a, const int 
 typedef int (*MLXAllFlagOpFn)(mlx_array *res, const mlx_array a, bool flag, const mlx_stream s);
 typedef int (*MLXAxesFlagOpFn)(mlx_array *res, const mlx_array a, const int *axes, size_t axes_num, bool flag, const mlx_stream s);
 
+typedef struct {
+  MLXUnaryArrayOpFn fn;
+  bool use_cpu;
+  const char *err_code;
+} MLXUnaryOpSpec;
+
+typedef struct {
+  MLXBinaryArrayOpFn fn;
+  bool use_cpu;
+  const char *err_code;
+} MLXBinaryOpSpec;
+
+typedef struct {
+  MLXUnaryArrayOpFn flat_fn;
+  MLXAxisUnaryOpFn axis_fn;
+  const char *err_code;
+} MLXOptionalAxisOpSpec;
+
+typedef struct {
+  MLXAllAxesOpFn all_fn;
+  MLXExplicitAxesOpFn axes_fn;
+  const char *err_code;
+} MLXOptionalAxesOpSpec;
+
+typedef struct {
+  MLXAllFlagOpFn all_fn;
+  MLXAxesFlagOpFn axes_fn;
+  const char *err_code;
+} MLXAxesFlagOpSpec;
+
 napi_value ThrowMLXError(napi_env env, const char *code, const char *msg);
 bool CheckMLXStatus(napi_env env, int status, const char *fallback_code);
 void EnsureEvalMutexReady(void);
@@ -101,43 +131,18 @@ bool ExtractOptionalMLXArray(napi_env env, napi_value val, mlx_array *out);
 napi_value WrapVectorArrayToJS(napi_env env, mlx_vector_array vec);
 bool ExtractVectorArrayFromJS(napi_env env, napi_value js_arr, mlx_vector_array *out_vec, uint32_t *out_len);
 
-napi_value DispatchUnaryArrayOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXUnaryArrayOpFn fn,
-  mlx_stream stream,
-  const char *err_code
-);
-napi_value DispatchBinaryArrayOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXBinaryArrayOpFn fn,
-  mlx_stream stream,
-  const char *err_code
-);
-napi_value DispatchOptionalAxisOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXUnaryArrayOpFn flat_fn,
-  MLXAxisUnaryOpFn axis_fn,
-  const char *err_code
-);
-napi_value DispatchOptionalAxesOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXAllAxesOpFn all_fn,
-  MLXExplicitAxesOpFn axes_fn,
-  const char *err_code
-);
-napi_value DispatchAxesFlagOp(
-  napi_env env,
-  napi_callback_info info,
-  MLXAllFlagOpFn all_fn,
-  MLXAxesFlagOpFn axes_fn,
-  const char *err_code
-);
+napi_value Export_DispatchedUnaryOp(napi_env env, napi_callback_info info);
+napi_value Export_DispatchedBinaryOp(napi_env env, napi_callback_info info);
+napi_value Export_DispatchedOptionalAxisOp(napi_env env, napi_callback_info info);
+napi_value Export_DispatchedOptionalAxesOp(napi_env env, napi_callback_info info);
+napi_value Export_DispatchedAxesFlagOp(napi_env env, napi_callback_info info);
 
+bool GetArgsAndData(napi_env env, napi_callback_info info, size_t expected, napi_value *args, void **out_data);
 bool GetArgs(napi_env env, napi_callback_info info, size_t expected, napi_value *args);
+bool ExtractInt32Tuple(napi_env env, const napi_value *vals, size_t count, int32_t *out, const char *err_msg);
+bool ExtractFiniteFloatArg(napi_env env, napi_value val, float *out, const char *err_msg);
+bool ExtractOptionalInt32Axis(napi_env env, napi_value val, bool *out_has_axis, int *out_axis);
+bool ExtractOptionalAxesArray(napi_env env, napi_value val, bool *out_has_axes, const int **out_axes, size_t *out_len);
 bool IsSupportedMLXArrayDtype(mlx_dtype dt);
 bool ExtractDtypeArg(napi_env env, napi_value val, mlx_dtype *out_dtype);
 bool ExtractShapeInt32(napi_env env, napi_value val, const int **out_ptr, int *out_ndim, size_t *out_product);
@@ -172,6 +177,8 @@ bool DefineOwnPropertyString(napi_env env, napi_value obj, const char *key, cons
 
 #define MLX_METHOD(name, fn) \
   { name, NULL, fn, NULL, NULL, NULL, (napi_property_attributes)(napi_writable | napi_enumerable | napi_configurable), NULL }
+#define MLX_METHOD_DATA(name, fn, data) \
+  { name, NULL, fn, NULL, NULL, NULL, (napi_property_attributes)(napi_writable | napi_enumerable | napi_configurable), (void *)(data) }
 
 napi_status RegisterFastQuantExports(napi_env env, napi_value exports);
 napi_status RegisterRandomExports(napi_env env, napi_value exports);

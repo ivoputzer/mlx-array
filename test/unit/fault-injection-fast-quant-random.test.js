@@ -2,7 +2,7 @@ import { describe, it, mock, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import driver from '../../driver.js'
 import { DTYPE_TO_CODE } from '../../lib/dtype.js'
-import { installCoreDriverMocks } from './_helpers.js'
+import { assertDriverFault, assertDriverFaultFrees, installCoreDriverMocks } from './_helpers.js'
 import {
   ERR_CODES,
   MLXArray,
@@ -33,69 +33,13 @@ import {
   sampleLogits
 } from '../../index.js'
 
-function installFastQuantRandomMocks () {
-  const { freed, makeHandle, allocId } = installCoreDriverMocks([2, 4])
-
-  mock.method(driver, 'softmax', h => makeHandle(h.shape))
-  mock.method(driver, 'max', h => makeHandle(h.shape))
-  mock.method(driver, 'argmax', h => makeHandle(h.shape.slice(0, -1), DTYPE_TO_CODE.uint32))
-
-  // Fast kernels
-  mock.method(driver, 'tril', h => makeHandle(h.shape))
-  mock.method(driver, 'triu', h => makeHandle(h.shape))
-  mock.method(driver, 'fastRmsNorm', h => makeHandle(h.shape))
-  mock.method(driver, 'fastLayerNorm', h => makeHandle(h.shape))
-  mock.method(driver, 'fastRope', h => makeHandle(h.shape))
-  mock.method(driver, 'fastScaledDotProductAttention', q => makeHandle(q.shape))
-  mock.method(driver, 'fastMetalKernelNew', () => ({ kernelId: allocId() }))
-  mock.method(driver, 'freeMetalKernel', () => true)
-  mock.method(driver, 'fastMetalKernelApply', (_k, _in, outShapes, outDtypes) =>
-    outShapes.map((s, i) => makeHandle(Array.from(s), outDtypes[i]))
-  )
-
-  // Quantization
-  mock.method(driver, 'quantize', (_w, _gs, _b, mode) =>
-    mode === 'affine'
-      ? [makeHandle([2, 8], DTYPE_TO_CODE.uint32), makeHandle([2, 1]), makeHandle([2, 1])]
-      : [makeHandle([2, 4], DTYPE_TO_CODE.uint32), makeHandle([2, 1], DTYPE_TO_CODE.uint8)]
-  )
-  mock.method(driver, 'dequantize', (_w, _s, _b, _gs, _bits, code) =>
-    makeHandle([2, 64], code ?? DTYPE_TO_CODE.float16)
-  )
-  mock.method(driver, 'quantizedMatmul', () => makeHandle([2, 2]))
-  mock.method(driver, 'gatherQmm', () => makeHandle([2, 2]))
-
-  // Random
-  mock.method(driver, 'randomSeed', () => {})
-  mock.method(driver, 'randomKey', () => makeHandle([2], DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'randomSplit', (_k, n) =>
-    Array.from({ length: n }, () => makeHandle([2], DTYPE_TO_CODE.uint32))
-  )
-  mock.method(driver, 'randomUniform', (s, _l, _h, code) => makeHandle(Array.from(s), code))
-  mock.method(driver, 'randomNormal', (s, code) => makeHandle(Array.from(s), code))
-  mock.method(driver, 'randomNormalBroadcast', (s, code) => makeHandle(Array.from(s), code))
-  mock.method(driver, 'randomBernoulli', (_p, s) => makeHandle(Array.from(s), DTYPE_TO_CODE.bool))
-  mock.method(driver, 'randomRandint', (_l, _h, s, code) => makeHandle(Array.from(s), code))
-  mock.method(driver, 'randomCategorical', () => makeHandle([2], DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'randomCategoricalNumSamples', (_l, _a, n) => makeHandle([2, n], DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'randomCategoricalShape', (_l, _a, s) => makeHandle(Array.from(s), DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'randomTopKMask', h => makeHandle(h.shape))
-  mock.method(driver, 'randomTopPFilter', h => ({
-    sortedLogits: makeHandle(h.shape),
-    sortedIndices: makeHandle(h.shape, DTYPE_TO_CODE.uint32)
-  }))
-  mock.method(driver, 'randomTakeSortedTokens', () => makeHandle([2], DTYPE_TO_CODE.uint32))
-
-  return { freed, makeHandle }
-}
-
 describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/random.js', () => {
   afterEach(() => {
     mock.restoreAll()
   })
 
   it('covers lib/fast.js validation branches, option overloads, MLXMetalKernel edge cases, and driver faults', () => {
-    const { freed, makeHandle } = installFastQuantRandomMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([2, 4])
 
     tidy(() => {
       const m2 = new MLXArray(makeHandle([2, 4]))
@@ -206,11 +150,7 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
       )
 
       // Fault injection across fast.js (including temporary scalar disposal & partial kernel output cleanup)
-      const fBefore = freed.size
-      const mSig = mock.method(driver, 'sigmoid', () => { throw new Error('sig err') })
-      assert.throws(() => sigmoid(1.0), err => err.code === ERR_CODES.EVAL_FAILED)
-      mSig.mock.restore()
-      assert.equal(freed.size, fBefore + 1)
+      assertDriverFaultFrees(freed, 1, 'sigmoid', () => sigmoid(1.0), ERR_CODES.EVAL_FAILED)
 
       for (const [method, call, code] of [
         ['tril', () => tril(m2), ERR_CODES.SHAPE_MISMATCH],
@@ -225,12 +165,7 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
         ['fastMetalKernelNew', () => fastMetalKernel(nullProtoSpec), ERR_CODES.INVALID_ARG],
         ['fastMetalKernelApply', () => kernel.execute([], nullProtoCfg), ERR_CODES.EVAL_FAILED]
       ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        try {
-          assert.throws(call, err => err.code === code)
-        } finally {
-          m.mock.restore()
-        }
+        assertDriverFault(method, call, code)
       }
 
       // Partial output handle failure in MLXMetalKernel.execute frees already-wrapped outputs
@@ -244,7 +179,7 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
   })
 
   it('covers lib/quant.js validation branches, mxfp8/nvfp4 modes, BigInt index leaves, and driver faults', () => {
-    const { freed, makeHandle } = installFastQuantRandomMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([2, 4])
 
     tidy(() => {
       const wFloat = new MLXArray(makeHandle([2, 64]))
@@ -295,29 +230,21 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
       gatherQmm(xNoT, wPacked, scales, biases, { transpose: false, lhsIndices: [0n], rhsIndices: [0n] })
 
       // Fault injection across quantize, dequantize, quantizedMatmul, and gatherQmm (verifying temporary index disposal)
-      for (const [method, call] of [
-        ['quantize', () => quantize(wFloat)],
-        ['dequantize', () => dequantize(wPacked, scales, biases)],
-        ['quantizedMatmul', () => quantizedMatmul(x, wPacked, scales, biases)]
-      ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(call, err => err.code === ERR_CODES.SHAPE_MISMATCH)
-        m.mock.restore()
-      }
-
-      const fBefore = freed.size
-      const mGather = mock.method(driver, 'gatherQmm', () => { throw new Error('gatherQmm err') })
-      assert.throws(
+      assertDriverFault('quantize', () => quantize(wFloat), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFault('dequantize', () => dequantize(wPacked, scales, biases), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFault('quantizedMatmul', () => quantizedMatmul(x, wPacked, scales, biases), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFaultFrees(
+        freed,
+        2,
+        'gatherQmm',
         () => gatherQmm(x, wPacked, scales, biases, { lhsIndices: [0], rhsIndices: [0] }),
-        err => err.code === ERR_CODES.SHAPE_MISMATCH
+        ERR_CODES.SHAPE_MISMATCH
       )
-      mGather.mock.restore()
-      assert.equal(freed.size, fBefore + 2)
     })
   })
 
   it('covers lib/random.js option & bound coercions, key forwarding, and driver fault cleanup', () => {
-    const { freed, makeHandle } = installFastQuantRandomMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([2, 4])
 
     tidy(() => {
       const key = new MLXArray(makeHandle([2], DTYPE_TO_CODE.uint32))
@@ -378,34 +305,13 @@ describe('v0.6 fault injection & edge cases: lib/fast.js, lib/quant.js & lib/ran
         ['randomTopPFilter', () => sampleLogits(logits, { topP: 0.9 }), ERR_CODES.EVAL_FAILED],
         ['randomTakeSortedTokens', () => sampleLogits(logits, { topP: 0.9 }), ERR_CODES.EVAL_FAILED]
       ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(call, err => err.code === code)
-        m.mock.restore()
+        assertDriverFault(method, call, code)
       }
 
-      let fBefore = freed.size
-      const mUni = mock.method(driver, 'randomUniform', () => { throw new Error('uni err') })
-      assert.throws(() => randomUniform([2], { low: 0, high: 1 }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mUni.mock.restore()
-      assert.equal(freed.size, fBefore + 2)
-
-      fBefore = freed.size
-      const mNormB = mock.method(driver, 'randomNormalBroadcast', () => { throw new Error('normB err') })
-      assert.throws(() => randomNormal([2], { loc: locTensor, scale: 2 }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mNormB.mock.restore()
-      assert.equal(freed.size, fBefore + 1)
-
-      fBefore = freed.size
-      const mBern = mock.method(driver, 'randomBernoulli', () => { throw new Error('bern err') })
-      assert.throws(() => randomBernoulli(0.5, { shape: [2] }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mBern.mock.restore()
-      assert.equal(freed.size, fBefore + 1)
-
-      fBefore = freed.size
-      const mRandInt = mock.method(driver, 'randomRandint', () => { throw new Error('randint err') })
-      assert.throws(() => randomRandint(0, 10, [2]), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mRandInt.mock.restore()
-      assert.equal(freed.size, fBefore + 2)
+      assertDriverFaultFrees(freed, 2, 'randomUniform', () => randomUniform([2], { low: 0, high: 1 }), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFaultFrees(freed, 1, 'randomNormalBroadcast', () => randomNormal([2], { loc: locTensor, scale: 2 }), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFaultFrees(freed, 1, 'randomBernoulli', () => randomBernoulli(0.5, { shape: [2] }), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFaultFrees(freed, 2, 'randomRandint', () => randomRandint(0, 10, [2]), ERR_CODES.SHAPE_MISMATCH)
     })
   })
 })

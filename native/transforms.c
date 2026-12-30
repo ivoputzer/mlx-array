@@ -568,9 +568,9 @@ static napi_value WrapClosureResourceExternal(napi_env env, mlx_closure cls) {
   return ext;
 }
 
-static napi_value Export_StopGradient(napi_env env, napi_callback_info info) {
-  return DispatchUnaryArrayOp(env, info, mlx_stop_gradient, g_gpu_stream, "MLX_ERR_EVAL_FAILED");
-}
+typedef struct {
+  bool is_jvp;
+} JacobianDirSpec;
 
 static napi_value Export_CloneArrayRef(napi_env env, napi_callback_info info) {
   napi_value args[1];
@@ -586,17 +586,18 @@ static napi_value Export_CloneArrayRef(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_eval_mutex);
 
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) {
-    if (cloned.ctx != NULL) mlx_array_free(cloned);
+    SafeFreeArray(&cloned);
     return NULL;
   }
   return WrapMLXArray(env, cloned);
 }
 
-static napi_value RunJacobianProduct(napi_env env, napi_callback_info info, bool is_jvp) {
-  const char *vec_key = is_jvp ? "jvps" : "vjps";
-
+static napi_value Export_DispatchedJacobianProduct(napi_env env, napi_callback_info info) {
   napi_value args[3];
-  if (!GetArgs(env, info, 3, args) || !EnsureMetalReady(env)) return NULL;
+  const JacobianDirSpec *spec = NULL;
+  if (!GetArgsAndData(env, info, 3, args, (void **)&spec) || !EnsureMetalReady(env)) return NULL;
+  bool is_jvp = spec->is_jvp;
+  const char *vec_key = is_jvp ? "jvps" : "vjps";
   DrainDeferredClosurePayloads(env);
 
   mlx_closure cls = { NULL };
@@ -656,14 +657,6 @@ static napi_value RunJacobianProduct(napi_env env, napi_callback_info info, bool
     return NULL;
   }
   return WrapVectorPairObject(env, res_outs, "outputs", res_grads, vec_key);
-}
-
-static napi_value Export_Vjp(napi_env env, napi_callback_info info) {
-  return RunJacobianProduct(env, info, false);
-}
-
-static napi_value Export_Jvp(napi_env env, napi_callback_info info) {
-  return RunJacobianProduct(env, info, true);
 }
 
 static napi_value Export_ValueAndGradNew(napi_env env, napi_callback_info info) {
@@ -906,26 +899,23 @@ static napi_value Export_CompileNew(napi_env env, napi_callback_info info) {
   return WrapClosureResourceExternal(env, compiled_cls);
 }
 
-static napi_value DispatchCompileToggle(napi_env env, int (*toggle_fn)(void)) {
+typedef struct {
+  int (*fn)(void);
+} CompileToggleSpec;
+
+static napi_value Export_DispatchedCompileToggle(napi_env env, napi_callback_info info) {
+  const CompileToggleSpec *spec = NULL;
+  size_t argc = 0;
+  napi_get_cb_info(env, info, &argc, NULL, NULL, (void **)&spec);
   EnsureEvalMutexReady();
   pthread_mutex_lock(&g_eval_mutex);
   ResetMLXError();
-  int status = toggle_fn();
+  int status = spec->fn();
   pthread_mutex_unlock(&g_eval_mutex);
   if (!CheckMLXStatus(env, status, "MLX_ERR_EVAL_FAILED")) return NULL;
   napi_value undef;
   napi_get_undefined(env, &undef);
   return undef;
-}
-
-static napi_value Export_EnableCompile(napi_env env, napi_callback_info info) {
-  (void)info;
-  return DispatchCompileToggle(env, mlx_enable_compile);
-}
-
-static napi_value Export_DisableCompile(napi_env env, napi_callback_info info) {
-  (void)info;
-  return DispatchCompileToggle(env, mlx_disable_compile);
 }
 
 static napi_value Export_SetCompileMode(napi_env env, napi_callback_info info) {
@@ -964,11 +954,17 @@ static napi_value Export_SetCompileMode(napi_env env, napi_callback_info info) {
 }
 
 napi_status RegisterTransformsExports(napi_env env, napi_value exports) {
+  static const MLXUnaryOpSpec kStopGradSpec = { mlx_stop_gradient, false, "MLX_ERR_EVAL_FAILED" };
+  static const JacobianDirSpec kVjpSpec = { false };
+  static const JacobianDirSpec kJvpSpec = { true };
+  static const CompileToggleSpec kEnableCompileSpec = { mlx_enable_compile };
+  static const CompileToggleSpec kDisableCompileSpec = { mlx_disable_compile };
+
   napi_property_descriptor desc[] = {
-    MLX_METHOD("stopGradient", Export_StopGradient),
+    MLX_METHOD_DATA("stopGradient", Export_DispatchedUnaryOp, &kStopGradSpec),
     MLX_METHOD("cloneArrayRef", Export_CloneArrayRef),
-    MLX_METHOD("vjp", Export_Vjp),
-    MLX_METHOD("jvp", Export_Jvp),
+    MLX_METHOD_DATA("vjp", Export_DispatchedJacobianProduct, &kVjpSpec),
+    MLX_METHOD_DATA("jvp", Export_DispatchedJacobianProduct, &kJvpSpec),
     MLX_METHOD("valueAndGradNew", Export_ValueAndGradNew),
     MLX_METHOD("valueAndGradApply", Export_ValueAndGradApply),
     MLX_METHOD("freeValueAndGrad", Export_FreeValueAndGrad),
@@ -976,8 +972,8 @@ napi_status RegisterTransformsExports(napi_env env, napi_value exports) {
     MLX_METHOD("closureApply", Export_ClosureApply),
     MLX_METHOD("freeClosure", Export_FreeClosure),
     MLX_METHOD("compileNew", Export_CompileNew),
-    MLX_METHOD("enableCompile", Export_EnableCompile),
-    MLX_METHOD("disableCompile", Export_DisableCompile),
+    MLX_METHOD_DATA("enableCompile", Export_DispatchedCompileToggle, &kEnableCompileSpec),
+    MLX_METHOD_DATA("disableCompile", Export_DispatchedCompileToggle, &kDisableCompileSpec),
     MLX_METHOD("setCompileMode", Export_SetCompileMode)
   };
   return napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

@@ -2,7 +2,7 @@ import { describe, it, mock, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import driver from '../../driver.js'
 import { DTYPE_TO_CODE } from '../../lib/dtype.js'
-import { installCoreDriverMocks } from './_helpers.js'
+import { assertDriverFault, assertDriverFaultFrees, installCoreDriverMocks } from './_helpers.js'
 import {
   ERR_CODES,
   MLXArray,
@@ -49,78 +49,6 @@ import {
   treeUnflatten
 } from '../../index.js'
 
-function installAdvancedDriverMocks () {
-  const { freed, makeHandle, allocId } = installCoreDriverMocks([4, 4])
-
-  // FFT & STFT
-  mock.method(driver, 'rfft', () => ({ real: makeHandle([3]), imag: makeHandle([3]) }))
-  mock.method(driver, 'rfftMagnitude', () => makeHandle([3]))
-  mock.method(driver, 'irfft', () => makeHandle([4]))
-  mock.method(driver, 'fft2', () => ({ real: makeHandle([4, 4]), imag: makeHandle([4, 4]) }))
-  mock.method(driver, 'ifft2', () => ({ real: makeHandle([4, 4]), imag: makeHandle([4, 4]) }))
-  mock.method(driver, 'stftPad', (h, axis, l, r) => {
-    const out = [...h.shape]
-    out[axis] += l + r
-    return makeHandle(out)
-  })
-  mock.method(driver, 'asStrided', (_h, shapeInt32) => makeHandle(Array.from(shapeInt32)))
-
-  // Convolutions
-  mock.method(driver, 'conv1d', () => makeHandle([1, 4, 2]))
-  mock.method(driver, 'conv2d', () => makeHandle([1, 4, 4, 2]))
-  mock.method(driver, 'convTranspose1d', () => makeHandle([1, 4, 2]))
-  mock.method(driver, 'convTranspose2d', () => makeHandle([1, 4, 4, 2]))
-
-  // Linalg & sorting
-  mock.method(driver, 'sort', h => makeHandle(h.shape))
-  mock.method(driver, 'argsort', h => makeHandle(h.shape, DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'argpartition', h => makeHandle(h.shape, DTYPE_TO_CODE.uint32))
-  mock.method(driver, 'takeAlongAxis', (_a, idx) => makeHandle(idx.shape))
-  mock.method(driver, 'putAlongAxis', a => makeHandle(a.shape, a.dtypeCode))
-  mock.method(driver, 'cumsum', h => makeHandle(h.shape))
-  mock.method(driver, 'cumprod', h => makeHandle(h.shape))
-  mock.method(driver, 'einsum', () => makeHandle([2, 2]))
-  mock.method(driver, 'repeat', () => makeHandle([8]))
-  mock.method(driver, 'tile', () => makeHandle([8]))
-  mock.method(driver, 'pad', h => makeHandle(h.shape, h.dtypeCode))
-  mock.method(driver, 'linalgQr', () => ({ q: makeHandle([2, 2]), r: makeHandle([2, 2]) }))
-  mock.method(driver, 'linalgSvd', (_h, uv) =>
-    uv ? { u: makeHandle([2, 2]), s: makeHandle([2]), vt: makeHandle([2, 2]) } : makeHandle([2])
-  )
-  mock.method(driver, 'linalgInv', () => makeHandle([2, 2]))
-  mock.method(driver, 'linalgCholesky', () => makeHandle([2, 2]))
-  mock.method(driver, 'linalgSolve', (_a, b) => makeHandle(b.shape))
-  mock.method(driver, 'linalgCross', a => makeHandle(a.shape))
-
-  // Transforms & compile
-  mock.method(driver, 'stopGradient', h => makeHandle(h.shape, h.dtypeCode))
-  mock.method(driver, 'vjp', (cb, primals) => {
-    const outs = cb(primals.map(p => makeHandle(p.shape, p.dtypeCode)))
-    return { outputs: outs, vjps: primals.map(p => makeHandle(p.shape, p.dtypeCode)) }
-  })
-  mock.method(driver, 'jvp', (cb, primals) => {
-    const outs = cb(primals.map(p => makeHandle(p.shape, p.dtypeCode)))
-    return { outputs: outs, jvps: outs.map(o => makeHandle(o.shape, o.dtypeCode)) }
-  })
-  mock.method(driver, 'valueAndGradNew', cb => ({ cb, vagId: allocId() }))
-  mock.method(driver, 'valueAndGradApply', (vag, inputs) => {
-    const vals = vag.cb(inputs.map(p => makeHandle(p.shape, p.dtypeCode)))
-    return { values: vals, grads: inputs.map(p => makeHandle(p.shape, p.dtypeCode)) }
-  })
-  mock.method(driver, 'freeValueAndGrad', () => true)
-  mock.method(driver, 'checkpointNew', cb => ({ cb, ckptId: allocId() }))
-  mock.method(driver, 'compileNew', cb => ({ cb, compId: allocId() }))
-  mock.method(driver, 'closureApply', (c, inputs) =>
-    c.cb(inputs.map(p => makeHandle(p.shape, p.dtypeCode)))
-  )
-  mock.method(driver, 'freeClosure', () => true)
-  mock.method(driver, 'enableCompile', () => {})
-  mock.method(driver, 'disableCompile', () => {})
-  mock.method(driver, 'setCompileMode', () => {})
-
-  return { freed, makeHandle }
-}
-
 describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg.js & lib/transforms.js', () => {
   afterEach(() => {
     enableCompile()
@@ -128,7 +56,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
   })
 
   it('covers lib/fft.js complex-pair disposal edge cases, validation branches, and driver faults', () => {
-    const { freed, makeHandle } = installAdvancedDriverMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([4, 4])
 
     // Partial & repeated complex-pair disposal
     const p1 = rfft(new MLXArray(makeHandle([4])))
@@ -192,14 +120,10 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
         ['fft2', () => fft2(m4)],
         ['ifft2', () => ifft2(m4)]
       ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(call, err => err.code === ERR_CODES.EVAL_FAILED)
-        m.mock.restore()
+        assertDriverFault(method, call, ERR_CODES.EVAL_FAILED)
       }
 
-      const mPad = mock.method(driver, 'stftPad', () => { throw new Error('pad err') })
-      assert.throws(() => stftMagnitude(v4, { nFft: 4, hopLength: 2, center: true }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mPad.mock.restore()
+      assertDriverFault('stftPad', () => stftMagnitude(v4, { nFft: 4, hopLength: 2, center: true }), ERR_CODES.SHAPE_MISMATCH)
 
       let padCalls = 0
       const mWinPad = mock.method(driver, 'stftPad', (h, axis, l, r) => {
@@ -211,14 +135,12 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       assert.throws(() => stftMagnitude(v4, { nFft: 4, winLength: 2, hopLength: 1, center: true }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       mWinPad.mock.restore()
 
-      const mStride = mock.method(driver, 'asStrided', () => { throw new Error('stride err') })
-      assert.throws(() => stftMagnitude(v4, { nFft: 4, hopLength: 1 }), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mStride.mock.restore()
+      assertDriverFault('asStrided', () => stftMagnitude(v4, { nFft: 4, hopLength: 1 }), ERR_CODES.SHAPE_MISMATCH)
     })
   })
 
   it('covers lib/conv.js parameter tuples, validation branches, upsample scaleFactor=1, and driver faults', () => {
-    const { makeHandle } = installAdvancedDriverMocks()
+    const { makeHandle } = installCoreDriverMocks([4, 4])
 
     tidy(() => {
       const x1 = new MLXArray(makeHandle([1, 4, 2]))
@@ -278,16 +200,14 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
         ['convTranspose1d', () => convTranspose1d(x1, w1), () => convTranspose1d(x1, w1, { bias: b1 })],
         ['convTranspose2d', () => convTranspose2d(x2, w2), () => convTranspose2d(x2, w2, { bias: b2 })]
       ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(fastCall, err => err.code === ERR_CODES.SHAPE_MISMATCH)
-        assert.throws(tidyCall, err => err.code === ERR_CODES.SHAPE_MISMATCH)
-        m.mock.restore()
+        assertDriverFault(method, fastCall, ERR_CODES.SHAPE_MISMATCH)
+        assertDriverFault(method, tidyCall, ERR_CODES.SHAPE_MISMATCH)
       }
     })
   })
 
   it('covers lib/linalg.js TypedArray index coercions, pad/tile/solve/cross validation, and LAPACK temporary cleanup', () => {
-    const { freed, makeHandle } = installAdvancedDriverMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([4, 4])
 
     tidy(() => {
       const v4 = new MLXArray(makeHandle([4]))
@@ -363,28 +283,12 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
         ['tile', () => tile(v4, 2), ERR_CODES.SHAPE_MISMATCH],
         ['linalgCross', () => linalgCross(c3, c3), ERR_CODES.SHAPE_MISMATCH]
       ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(call, err => err.code === code)
-        m.mock.restore()
+        assertDriverFault(method, call, code)
       }
 
-      let fBefore = freed.size
-      const mTakeA = mock.method(driver, 'takeAlongAxis', () => { throw new Error('takeA err') })
-      assert.throws(() => takeAlongAxis(v4, [0]), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mTakeA.mock.restore()
-      assert.equal(freed.size, fBefore + 1)
-
-      fBefore = freed.size
-      const mPutA = mock.method(driver, 'putAlongAxis', () => { throw new Error('putA err') })
-      assert.throws(() => putAlongAxis(v4, [0], 1), err => err.code === ERR_CODES.SHAPE_MISMATCH)
-      mPutA.mock.restore()
-      assert.equal(freed.size, fBefore + 2)
-
-      fBefore = freed.size
-      const mPad = mock.method(driver, 'pad', () => { throw new Error('pad err') })
-      assert.throws(() => pad(m2, 1, { value: 5 }), err => err.code === ERR_CODES.INVALID_ARG)
-      mPad.mock.restore()
-      assert.equal(freed.size, fBefore + 1)
+      assertDriverFaultFrees(freed, 1, 'takeAlongAxis', () => takeAlongAxis(v4, [0]), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFaultFrees(freed, 2, 'putAlongAxis', () => putAlongAxis(v4, [0], 1), ERR_CODES.SHAPE_MISMATCH)
+      assertDriverFaultFrees(freed, 1, 'pad', () => pad(m2, 1, { value: 5 }), ERR_CODES.INVALID_ARG)
 
       for (const [method, call, expectedTemps] of [
         ['linalgQr', () => linalgQr(m2f16), 1],
@@ -393,17 +297,13 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
         ['linalgCholesky', () => linalgCholesky(m2f16), 1],
         ['linalgSolve', () => linalgSolve(m2f16, m2f16), 2]
       ]) {
-        fBefore = freed.size
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(call, err => err.code === ERR_CODES.EVAL_FAILED)
-        m.mock.restore()
-        assert.equal(freed.size, fBefore + expectedTemps)
+        assertDriverFaultFrees(freed, expectedTemps, method, call, ERR_CODES.EVAL_FAILED)
       }
     })
   })
 
   it('covers lib/transforms.js nested user-throw unwinding, TOCTOU runner disposal, statics serialization, and driver faults', () => {
-    const { freed, makeHandle } = installAdvancedDriverMocks()
+    const { freed, makeHandle } = installCoreDriverMocks([4, 4])
 
     tidy(() => {
       const s0 = new MLXArray(makeHandle([]))
@@ -412,9 +312,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
       // Null-prototype options object in grad/valueAndGrad, non-array treeUnflatten leaves, & stopGradient method + fault
       assert.throws(() => treeUnflatten(treeFlatten(x).treedef, 'not-an-array'), err => err.code === ERR_CODES.SHAPE_MISMATCH)
       x.stopGradient()
-      const mStop = mock.method(driver, 'stopGradient', () => { throw new Error('stop err') })
-      assert.throws(() => stopGradient(x), err => err.code === ERR_CODES.EVAL_FAILED)
-      mStop.mock.restore()
+      assertDriverFault('stopGradient', () => stopGradient(x), ERR_CODES.EVAL_FAILED)
 
       // Nested transform user exception hits activeUserThrown.has === true & activeTraceCallDepth > 0
       const userErr = new TypeError('inner user trace failure')
@@ -529,9 +427,7 @@ describe('v0.6 fault injection & edge cases: lib/fft.js, lib/conv.js, lib/linalg
         ['disableCompile', () => disableCompile(), ERR_CODES.EVAL_FAILED],
         ['setCompileMode', () => setCompileMode('no_fuse'), ERR_CODES.INVALID_ARG]
       ]) {
-        const m = mock.method(driver, method, () => { throw new Error(`${method} err`) })
-        assert.throws(call, err => err.code === code)
-        m.mock.restore()
+        assertDriverFault(method, call, code)
       }
     })
   })
