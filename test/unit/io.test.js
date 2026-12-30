@@ -4,7 +4,7 @@ import { writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import driver from '../../driver.js'
-import { resolveFilePath } from '../../lib/io.js'
+import { resolveFilePath } from '../../lib/_internal.js'
 import {
   MLXError,
   ERR_CODES,

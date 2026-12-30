@@ -1,4 +1,70 @@
 import driver, { type MLXDriver } from '../../driver.js'
+import subpathDriver, { type MLXDriver as SubpathMLXDriver } from 'mlx-core/driver'
+import * as mxRoot from 'mlx-core'
+import {
+  fastRope as subpathFastRope,
+  fastScaledDotProductAttention as subpathSdpa,
+  MLXMetalKernel as SubpathMetalKernel,
+  fastMetalKernel as subpathFastMetalKernel,
+  type FastRopeOptions,
+  type FastSdpaOptions
+} from 'mlx-core/fast'
+import {
+  linalgSvd as subpathLinalgSvd,
+  linalgQr as subpathLinalgQr,
+  einsum as subpathEinsum,
+  type SvdResult as SubpathSvdResult,
+  type QrResult as SubpathQrResult
+} from 'mlx-core/linalg'
+import {
+  rfft as subpathRfft,
+  fft2 as subpathFft2,
+  stftMagnitude as subpathStftMagnitude,
+  type ComplexSpectrumPair as SubpathComplexPair,
+  type StftMagnitudeOptions
+} from 'mlx-core/fft'
+import {
+  conv1d as subpathConv1d,
+  conv2d as subpathConv2d,
+  convTranspose2d as subpathConvTranspose2d,
+  upsampleNearest2d as subpathUpsampleNearest2d,
+  type Conv2dOptions
+} from 'mlx-core/conv'
+import {
+  randomKey as subpathRandomKey,
+  randomNormal as subpathRandomNormal,
+  sampleLogits as subpathSampleLogits,
+  type SampleLogitsOptions
+} from 'mlx-core/random'
+import {
+  quantize as subpathQuantize,
+  dequantize as subpathDequantize,
+  quantizedMatmul as subpathQuantizedMatmul,
+  gatherQmm as subpathGatherQmm,
+  type QuantizeOptions
+} from 'mlx-core/quant'
+import {
+  SafetensorsBundle as SubpathSafetensorsBundle,
+  loadSafetensors as subpathLoadSafetensors,
+  saveSafetensors as subpathSaveSafetensors,
+  loadNpy as subpathLoadNpy,
+  saveNpy as subpathSaveNpy,
+  disposeAll as subpathDisposeAll
+} from 'mlx-core/io'
+import {
+  isMetalAvailable as subpathIsMetalAvailable,
+  memorySnapshot as subpathMemorySnapshot,
+  deviceInfo as subpathDeviceInfo,
+  type MemorySnapshot as SubpathMemorySnapshot,
+  type DeviceInfo as SubpathDeviceInfo
+} from 'mlx-core/memory'
+import {
+  treeFlatten as subpathTreeFlatten,
+  valueAndGrad as subpathValueAndGrad,
+  compile as subpathCompile,
+  type CompileMode as SubpathCompileMode,
+  type MLXCompiledFunction as SubpathCompiledFn
+} from 'mlx-core/transforms'
 import * as mx from '../../index.js'
 import {
   MLXArray,
@@ -161,9 +227,81 @@ import {
 } from '../../index.js'
 
 const drv: MLXDriver = driver
+const subDrv: SubpathMLXDriver = subpathDriver
 const ver: string = mx.version
+const rootVer: string = mxRoot.version
 void drv
+void subDrv
 void ver
+void rootVer
+
+function verifySubpathImports (
+  ropeOpts: FastRopeOptions,
+  sdpaOpts: FastSdpaOptions,
+  stftOpts: StftMagnitudeOptions,
+  convOpts: Conv2dOptions,
+  sampleOpts: SampleLogitsOptions,
+  quantOpts: QuantizeOptions,
+  mode: SubpathCompileMode
+): void {
+  const fnRefs = [
+    subpathFastRope,
+    subpathSdpa,
+    subpathFastMetalKernel,
+    subpathLinalgSvd,
+    subpathLinalgQr,
+    subpathEinsum,
+    subpathRfft,
+    subpathFft2,
+    subpathStftMagnitude,
+    subpathConv1d,
+    subpathConv2d,
+    subpathConvTranspose2d,
+    subpathUpsampleNearest2d,
+    subpathRandomKey,
+    subpathRandomNormal,
+    subpathSampleLogits,
+    subpathQuantize,
+    subpathDequantize,
+    subpathQuantizedMatmul,
+    subpathGatherQmm,
+    subpathLoadSafetensors,
+    subpathSaveSafetensors,
+    subpathLoadNpy,
+    subpathSaveNpy,
+    subpathDisposeAll,
+    subpathIsMetalAvailable,
+    subpathMemorySnapshot,
+    subpathDeviceInfo,
+    subpathTreeFlatten,
+    subpathValueAndGrad,
+    subpathCompile
+  ]
+  const ctorRefs: [typeof MLXMetalKernel, typeof SafetensorsBundle] = [
+    SubpathMetalKernel,
+    SubpathSafetensorsBundle
+  ]
+  type SubpathTypeChecks = [
+    SubpathSvdResult,
+    SubpathQrResult,
+    SubpathComplexPair,
+    SubpathMemorySnapshot,
+    SubpathDeviceInfo,
+    SubpathCompiledFn<(x: MLXArray) => MLXArray>
+  ]
+  const nullChecks: SubpathTypeChecks | null = null
+  void ropeOpts
+  void sdpaOpts
+  void stftOpts
+  void convOpts
+  void sampleOpts
+  void quantOpts
+  void mode
+  void fnRefs
+  void ctorRefs
+  void nullChecks
+}
+void verifySubpathImports
 
 async function verifyTypes (): Promise<void> {
   const hasGpu: boolean = isMetalAvailable()

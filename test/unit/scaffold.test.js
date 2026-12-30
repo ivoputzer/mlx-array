@@ -36,13 +36,18 @@ describe('package scaffold invariants', () => {
       'mlx.node',
       'default.metallib'
     ])
-    assert.deepEqual(pkg.exports['.'], {
-      types: './index.d.ts',
-      default: './index.js'
-    })
-    assert.deepEqual(pkg.exports['./driver'], {
-      types: './driver.d.ts',
-      default: './driver.js'
+    assert.deepEqual(pkg.exports, {
+      '.': { types: './index.d.ts', default: './index.js' },
+      './fast': { types: './lib/fast.d.ts', default: './lib/fast.js' },
+      './linalg': { types: './lib/linalg.d.ts', default: './lib/linalg.js' },
+      './fft': { types: './lib/fft.d.ts', default: './lib/fft.js' },
+      './conv': { types: './lib/conv.d.ts', default: './lib/conv.js' },
+      './random': { types: './lib/random.d.ts', default: './lib/random.js' },
+      './quant': { types: './lib/quant.d.ts', default: './lib/quant.js' },
+      './io': { types: './lib/io.d.ts', default: './lib/io.js' },
+      './memory': { types: './lib/memory.d.ts', default: './lib/memory.js' },
+      './transforms': { types: './lib/transforms.d.ts', default: './lib/transforms.js' },
+      './driver': { types: './driver.d.ts', default: './driver.js' }
     })
   })
 

@@ -13,7 +13,7 @@ import {
   resolveDTypeCode
 } from '../../lib/dtype.js'
 import { wrapNativeError } from '../../lib/errors.js'
-import { resolveFilePath } from '../../lib/io.js'
+import { resolveFilePath } from '../../lib/_internal.js'
 import { assertDriverFault, assertDriverFaultFrees, installCoreDriverMocks } from './_helpers.js'
 import {
   MLXError,

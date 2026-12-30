@@ -11,6 +11,7 @@
   "include": [
     "../../index.d.ts",
     "../../driver.d.ts",
+    "../../lib/*.d.ts",
     "./index.test-d.ts"
   ]
 }

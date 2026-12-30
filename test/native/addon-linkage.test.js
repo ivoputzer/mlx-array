@@ -78,6 +78,10 @@ describe('native addon build & standalone linkage', () => {
       assert.ok(packedPaths.includes('driver.js'))
       assert.ok(packedPaths.includes('mlx.node'))
       assert.ok(packedPaths.includes('default.metallib'))
+      for (const domain of ['fast', 'linalg', 'fft', 'conv', 'random', 'quant', 'io', 'memory', 'transforms']) {
+        assert.ok(packedPaths.includes(`lib/${domain}.js`), `Missing lib/${domain}.js in npm pack tarball`)
+        assert.ok(packedPaths.includes(`lib/${domain}.d.ts`), `Missing lib/${domain}.d.ts in npm pack tarball`)
+      }
 
       const allowedExact = new Set([
         'LICENSE',
@@ -93,7 +97,9 @@ describe('native addon build & standalone linkage', () => {
       ])
 
       for (const p of packedPaths) {
-        const isWhitelisted = allowedExact.has(p) || (p.startsWith('lib/') && p.endsWith('.js'))
+        const isWhitelisted =
+          allowedExact.has(p) ||
+          (p.startsWith('lib/') && (p.endsWith('.js') || p.endsWith('.d.ts')))
         assert.ok(isWhitelisted, `Unexpected file included in npm pack tarball: ${p}`)
       }
     } finally {

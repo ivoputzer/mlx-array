@@ -1,6 +1,26 @@
 # `mlx-core` Reference Manual
 
-Complete API and systems architecture reference for `mlx-core` (`v1.1.0`), covering all 176 public exports, 11 Apple Silicon Metal `DType`s, Unified Memory lifecycle primitives, and standardized `MLXError` codes.
+Complete API and systems architecture reference for `mlx-core` (`v1.1.0`), covering all 176 public exports, focused ESM domain subpaths, 11 Apple Silicon Metal `DType`s, Unified Memory lifecycle primitives, and standardized `MLXError` codes.
+
+---
+
+## ESM Subpath Entrypoints
+
+Every public symbol is exported from the root `'mlx-core'` package and also grouped into typed domain subpaths (`NodeNext`-compatible `.d.ts` declarations included):
+
+| Import Specifier | Domain Scope | Key Runtime & Type Exports |
+| :--- | :--- | :--- |
+| `'mlx-core'` | Complete public surface (`176` exports) | `MLXArray`, `array`, `zeros`, `tidy`, `asyncTidy`, `evalAsync`, plus all domain exports below |
+| `'mlx-core/fast'` | Activations, fused Transformer kernels & custom `.metal` shaders | `fastRmsNorm`, `fastLayerNorm`, `groupNorm`, `fastRope`, `fastScaledDotProductAttention`, `sigmoid`..`gelu`, `tril`/`triu`, `fastMetalKernel`, `MLXMetalKernel` |
+| `'mlx-core/linalg'` | Sorting, structural scatter/padding, `einsum` & LAPACK decompositions | `sort`, `argsort`, `argpartition`, `takeAlongAxis`, `putAlongAxis`, `cumsum`, `cumprod`, `einsum`, `repeat`, `tile`, `pad`, `linalgQr`, `linalgSvd`, `linalgInv`, `linalgCholesky`, `linalgSolve`, `linalgCross` |
+| `'mlx-core/fft'` | 1D/2D FFT & Whisper strided STFT spectrograms | `rfft`, `rfftMagnitude`, `irfft`, `fft2`, `ifft2`, `hannWindow`, `stftMagnitude`, `type ComplexSpectrumPair` |
+| `'mlx-core/conv'` | 1D/2D convolutions, transposed convolutions & spatial upsampling | `conv1d`, `conv2d`, `convTranspose1d`, `convTranspose2d`, `upsampleNearest2d` |
+| `'mlx-core/random'` | Stateless Threefry GPU PRNG & on-GPU LLM token sampling | `randomSeed`, `randomKey`, `randomSplit`, `randomUniform`, `randomNormal`, `randomBernoulli`, `randomRandint`, `randomCategorical`, `sampleLogits` |
+| `'mlx-core/quant'` | 1–8 bit affine & microscaling quantization + MoE routed matmul | `quantize`, `dequantize`, `quantizedMatmul`, `gatherQmm` |
+| `'mlx-core/io'` | Atomic & memory-mapped `.safetensors` / `.npy` disk I/O | `loadSafetensors`, `saveSafetensors`, `SafetensorsBundle`, `loadNpy`, `saveNpy`, `disposeAll` |
+| `'mlx-core/memory'` | Metal device introspection & Unified Memory allocator controls | `isMetalAvailable`, `deviceInfo`, `memorySnapshot`, `clearCache`, `resetPeakMemory`, `setCacheLimit`, `setMemoryLimit`, `formatBytes`, `formatMemory` |
+| `'mlx-core/transforms'` | Parameter trees, reverse/forward autograd, checkpointing & `compile()` | `treeFlatten`, `treeUnflatten`, `treeMap`, `stopGradient`, `vjp`, `jvp`, `valueAndGrad`, `grad`, `checkpoint`, `compile`, `enableCompile`, `disableCompile`, `setCompileMode` |
+| `'mlx-core/driver'` | Low-level N-API v8 binding proxy over `./mlx.node` | `default` (`MLXDriver`) |
 
 ---
 

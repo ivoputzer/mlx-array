@@ -53,6 +53,8 @@ const topDocs = await asyncTidy(async () => {
 console.log(topDocs)
 ```
 
+Domain modules can also be imported via typed ESM subpaths: `'mlx-core/fast'`, `'mlx-core/linalg'`, `'mlx-core/fft'`, `'mlx-core/conv'`, `'mlx-core/random'`, `'mlx-core/quant'`, `'mlx-core/io'`, `'mlx-core/memory'`, `'mlx-core/transforms'`, and `'mlx-core/driver'`.
+
 ## Apple Silicon Benchmarks
 
 Measured via `npm run bench` ([methodology & full 36-case report](./bench/README.md)) on an **Apple M4 Pro** (24 GB Unified RAM, Node `v26.15.0`, `0 B` leaked across all runs):
