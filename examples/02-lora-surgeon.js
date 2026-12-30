@@ -55,7 +55,7 @@ async function runLoraSurgeonExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 02: LoRA Adapter Inspector & Weight Merger')
+  console.log('mlx-core Example 02: LoRA Adapter Inspector & Weight Merger')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   let tempDir

@@ -4,7 +4,7 @@ set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Build architecture for Apple S
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS deployment target" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-project(mlx_array VERSION 1.0.0 LANGUAGES C CXX OBJC)
+project(mlx_core VERSION 1.1.0 LANGUAGES C CXX OBJC)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -15,8 +15,8 @@ set(CMAKE_OBJC_STANDARD 11)
 # Read exact package version (including prerelease tags like -draft.0) from package.json
 # Track package.json as a configure dependency so version bumps auto-rebuild binding.c!
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/package.json")
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/package.json" MLX_ARRAY_PKG_JSON)
-string(JSON MLX_ARRAY_PKG_VERSION GET "${MLX_ARRAY_PKG_JSON}" "version")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/package.json" MLX_CORE_PKG_JSON)
+string(JSON MLX_CORE_PKG_VERSION GET "${MLX_CORE_PKG_JSON}" "version")
 
 # Auto-detect Node.js N-API headers if NODE_INCLUDE_DIR was not passed explicitly
 if(NOT NODE_INCLUDE_DIR)
@@ -76,7 +76,7 @@ target_include_directories(mlx_node_addon PRIVATE
 
 target_compile_definitions(mlx_node_addon PRIVATE
   NAPI_VERSION=8
-  PACKAGE_VERSION="${MLX_ARRAY_PKG_VERSION}"
+  PACKAGE_VERSION="${MLX_CORE_PKG_VERSION}"
 )
 
 target_compile_options(mlx_node_addon PRIVATE

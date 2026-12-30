@@ -4,7 +4,7 @@
 
 ## Safetensors Serialization (`loadSafetensors`, `saveSafetensors`, `SafetensorsBundle`)
 
-`mlx-array` treats Hugging Face `.safetensors` as its primary zero-overhead weight format (`MLX_BUILD_GGUF=OFF` by design to keep the binary lean and free of legacy quantization baggage). Both `loadSafetensors` and `saveSafetensors` execute disk I/O off the V8 main thread via `napi_async_work` and expand leading `~/` paths against `os.homedir()`.
+`mlx-core` treats Hugging Face `.safetensors` as its primary zero-overhead weight format (`MLX_BUILD_GGUF=OFF` by design to keep the binary lean and free of legacy quantization baggage). Both `loadSafetensors` and `saveSafetensors` execute disk I/O off the V8 main thread via `napi_async_work` and expand leading `~/` paths against `os.homedir()`.
 
 ```ts
 class SafetensorsBundle {
@@ -46,7 +46,7 @@ function saveNpy(filePath: string, array: MLXArray): Promise<void>
 
 ## Standardized Error Handling (`MLXError` & `ERR_CODES`)
 
-Every validation failure, disposed-handle access, Metal shader error, or disk failure in `mlx-array` throws (or rejects with) an instance of `MLXError` carrying a machine-readable `err.code`:
+Every validation failure, disposed-handle access, Metal shader error, or disk failure in `mlx-core` throws (or rejects with) an instance of `MLXError` carrying a machine-readable `err.code`:
 
 ```ts
 class MLXError extends Error {
@@ -72,9 +72,9 @@ class MLXError extends Error {
 
 ## Building from Source & Headless CI Behavior
 
-Published npm releases (`npm install mlx-array`) ship precompiled `darwin-arm64` `mlx.node` (`N-API v8`) and `default.metallib` out of the box—end users never need Xcode or CMake installed.
+Published npm releases (`npm install mlx-core`) ship precompiled `darwin-arm64` `mlx.node` (`N-API v8`) and `default.metallib` out of the box—end users never need Xcode or CMake installed.
 
-When developing on the `mlx-array` repository itself, two workflows are supported:
+When developing on the `mlx-core` repository itself, two workflows are supported:
 
 ### 1. "Go Lite" (JavaScript / Docs / Tests Only — Zero C++ Compile)
 
@@ -105,5 +105,5 @@ npm run bench           # 5-suite / 36-case Apple Silicon Metal benchmark harnes
 ### Headless & Sandboxed CI Behavior
 
 - `mlx.node` initializes Metal lazily (`EnsureMetalReady` via `pthread_once`) rather than inside `NAPI_MODULE_INIT`.
-- Importing `mlx-array`, inspecting `DType` / `ERR_CODES` / `version`, and running the entire Tier-1 mocked driver unit suite (`npm run test:unit`) succeed even in restricted sandboxes or containers where `isMetalAvailable() === false`.
+- Importing `mlx-core`, inspecting `DType` / `ERR_CODES` / `version`, and running the entire Tier-1 mocked driver unit suite (`npm run test:unit`) succeed even in restricted sandboxes or containers where `isMetalAvailable() === false`.
 - Tier-2 hardware suites (`test/native/*.test.js`), `examples/01..09`, and `bench/run.js` detect `isMetalAvailable()` cleanly at runtime.

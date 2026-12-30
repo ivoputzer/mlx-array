@@ -1,7 +1,7 @@
-mlx-array Third-Party Notices
-=============================
+mlx-core Third-Party Notices
+============================
 
-Prebuilt binary distributions of mlx-array (mlx.node and default.metallib)
+Prebuilt binary distributions of mlx-core (mlx.node and default.metallib)
 statically link or incorporate compiled code from the following open-source
 projects:
 

@@ -83,7 +83,7 @@ function runMoeExpertRouterExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 08: Sparse Mixture-of-Experts Top-2 Router (gatherQmm + Aux Load-Balance Loss)')
+  console.log('mlx-core Example 08: Sparse Mixture-of-Experts Top-2 Router (gatherQmm + Aux Load-Balance Loss)')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   clearCache()

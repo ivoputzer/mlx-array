@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Binary-exact cross-engine numerical oracle for mlx-array (v0.7).
+Binary-exact cross-engine numerical oracle for mlx-core.
 
 Reads raw tensor inputs from `<workdir>/inputs.safetensors` and `<workdir>/input_sample.npy`,
 computes reference outputs using independent pure-NumPy implementations (and upstream Python

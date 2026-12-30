@@ -1,6 +1,6 @@
 # 03 — Fused Transformer Kernels, Quantization, MoE & GPU Sampling
 
-`mlx-array` binds MLX's hand-tuned Apple Silicon Metal kernels for Transformer inference (`fastRmsNorm`, `fastLayerNorm`, `fastRope`, `fastScaledDotProductAttention`), affine & microscaling quantized matrix multiplication (`quantize`, `dequantize`, `quantizedMatmul`, MoE `gatherQmm`), deterministic Threefry GPU PRNG, and zero-readback `sampleLogits`.
+`mlx-core` binds MLX's hand-tuned Apple Silicon Metal kernels for Transformer inference (`fastRmsNorm`, `fastLayerNorm`, `fastRope`, `fastScaledDotProductAttention`), affine & microscaling quantized matrix multiplication (`quantize`, `dequantize`, `quantizedMatmul`, MoE `gatherQmm`), deterministic Threefry GPU PRNG, and zero-readback `sampleLogits`.
 
 ---
 

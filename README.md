@@ -1,11 +1,11 @@
-# `mlx-array`
-[![cd](https://img.shields.io/github/actions/workflow/status/ivoputzer/mlx-array/cd.yml?style=flat-square&label=cd)](https://github.com/ivoputzer/mlx-array/actions/workflows/cd.yml)
+# `mlx-core`
+[![cd](https://img.shields.io/github/actions/workflow/status/ivoputzer/mlx-core/cd.yml?style=flat-square&label=cd)](https://github.com/ivoputzer/mlx-core/actions/workflows/cd.yml)
 [![dependencies](https://img.shields.io/badge/dependencies-0-blue.svg?style=flat-square&colorB=44CC11)](package.json)
 [![linter](https://img.shields.io/badge/style-neostandard-brightgreen.svg?style=flat-square)](https://github.com/neostandard/neostandard)
-[![coverage](https://img.shields.io/coverallsCoverage/github/ivoputzer/mlx-array?branch=main&style=flat-square)](https://coveralls.io/github/ivoputzer/mlx-array?branch=main)
+[![coverage](https://img.shields.io/coverallsCoverage/github/ivoputzer/mlx-core?branch=main&style=flat-square)](https://coveralls.io/github/ivoputzer/mlx-core?branch=main)
 [![platform](https://img.shields.io/badge/platform-darwin--arm64-blue.svg?style=flat-square)](https://github.com/ml-explore/mlx)
 [![node](https://img.shields.io/badge/node-24%2B-blue.svg?style=flat-square)](https://nodejs.org/docs/latest-v24.x/api)
-[![version](https://img.shields.io/npm/v/mlx-array.svg?style=flat-square&colorB=007EC6)](https://www.npmjs.com/package/mlx-array)
+[![version](https://img.shields.io/npm/v/mlx-core.svg?style=flat-square&colorB=007EC6)](https://www.npmjs.com/package/mlx-core)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square&colorB=007EC6)](https://spdx.org/licenses/MIT)
 
 Zero-dependency Apple Silicon (`darwin-arm64`) tensor and matrix math for Node.js, statically linking Apple's **MLX** Metal GPU runtime into a C11 Node-API (`N-API v8`) addon. Designed for local LLM/MoE inference, RAG vector search, vision/diffusion VAEs, spectral audio DSP, and LoRA fine-tuning directly in Unified Memory.
@@ -21,7 +21,7 @@ Zero-dependency Apple Silicon (`darwin-arm64`) tensor and matrix math for Node.j
 - **Runtime**: Node.js `>= 24.0.0` (`"engines": { "node": ">=24.0.0" }`)
 
 ```bash
-npm install mlx-array
+npm install mlx-core
 ```
 
 ## Quickstart
@@ -30,7 +30,7 @@ npm install mlx-array
 import {
   randomKey, randomSplit, randomNormal, l2Normalize, cosineSimilarity,
   topK, silu, add, mul, compile, tidy, asyncTidy, evalAsync
-} from 'mlx-array'
+} from 'mlx-core'
 
 using root = randomKey(42)
 const [kCorpus, kQuery] = randomSplit(root, 2)
@@ -60,7 +60,7 @@ Measured via `npm run bench` ([methodology & full 36-case report](./bench/README
 | Workload | Implementation | p50 | Throughput / Speedup |
 | :--- | :--- | ---: | ---: |
 | **RAG Search** (`100,000 × 768`, `topK = 5`) | V8 `Float32Array` CPU loop | `46.38 ms` | `6.6 GB/s` (`1.0×`) |
-| **RAG Search** (`100,000 × 768`, `topK = 5`) | `mlx-array` Metal `float32` / `float16` | **`2.01 / 1.58 ms`** | **`153.0 / 97.4 GB/s` (`23.1×` / `29.4×`)** |
+| **RAG Search** (`100,000 × 768`, `topK = 5`) | `mlx-core` Metal `float32` / `float16` | **`2.01 / 1.58 ms`** | **`153.0 / 97.4 GB/s` (`23.1×` / `29.4×`)** |
 | **16 KB Zero-Copy Ingest** (`16,384 × 768` `f32`) | `fromBufferZeroCopy` vs `array` copy | **`0.212 ms`** | **`4.5×` faster** (`vs 0.952 ms`) |
 | **Dense GEMM** (`[4096, 4096] @ [4096, 4096]`) | `float16` / `bfloat16` / `float32` | **`23.34 / 26.38 ms`** | **`5.89 / 5.21 TFLOPS`** |
 | **8B GQA Transformer Decode** (`1` tok, `ctx = 512`) | `Q4_64` / `Q8_64` / `bfloat16` | **`1.76 / 2.10 / 3.83 ms/L`** | **`17.8 / 14.8 / 8.2 tok/s @ 32L`** (up to `115 GB/s`) |

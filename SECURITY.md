@@ -6,18 +6,18 @@ Security fixes are released on the latest minor version line targeting Node.js `
 
 | Version | Supported |
 | :--- | :---: |
-| `0.5.x` | Yes |
-| `< 0.5.0` | No |
+| `1.1.x` | Yes |
+| `< 1.1.0` | No |
 
 ---
 
 ## Threat Model
 
-`mlx-array` bridges V8 JavaScript and Apple's native C++/Metal `mlx` + `mlx-c` compute engine inside the same Node.js process via an ABI-stable C11 Node-API (`N-API v8`) addon (`mlx.node` + `default.metallib`).
+`mlx-core` bridges V8 JavaScript and Apple's native C++/Metal `mlx` + `mlx-c` compute engine inside the same Node.js process via an ABI-stable C11 Node-API (`N-API v8`) addon (`mlx.node` + `default.metallib`).
 
 ### Untrusted Inputs (In Scope)
 
-`mlx-array` treats **external model artifacts and runtime data inputs** as untrusted and enforces memory, type, and process-stability invariants against them:
+`mlx-core` treats **external model artifacts and runtime data inputs** as untrusted and enforces memory, type, and process-stability invariants against them:
 
 1. **Untrusted `.safetensors` and `.npy` files from disk or remote hubs**:
    - Regular-file enforcement via `fstat` (`S_ISREG`) rejecting directories, FIFOs, and device nodes (e.g., `/dev/zero`) before opening readers.
@@ -50,9 +50,9 @@ Security fixes are released on the latest minor version line targeting Node.js `
 
 Please **do not** open a public GitHub issue for suspected memory-safety, crash, or file-parsing vulnerabilities.
 
-Instead, report vulnerabilities privately via **[GitHub Private Vulnerability Reporting](https://github.com/ivoputzer/mlx-array/security/advisories/new)** (or directly to the maintainer address listed in `package.json`), including:
+Instead, report vulnerabilities privately via **[GitHub Private Vulnerability Reporting](https://github.com/ivoputzer/mlx-core/security/advisories/new)** (or directly to the maintainer address listed in `package.json`), including:
 
-1. Affected `mlx-array` version, macOS version, Apple Silicon chip, and Node.js version (`node -v`).
+1. Affected `mlx-core` version, macOS version, Apple Silicon chip, and Node.js version (`node -v`).
 2. Minimal reproduction script or crafted binary fixture demonstrating the issue.
 3. Expected vs. observed behavior (error code, leak delta, or crash trace).
 

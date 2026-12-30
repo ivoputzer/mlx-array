@@ -1,17 +1,17 @@
 {
-  "name": "mlx-array",
-  "version": "1.0.0",
+  "name": "mlx-core",
+  "version": "1.1.0",
   "description": "Zero-dependency Apple Silicon tensor and matrix math for Node.js via MLX Metal GPU and N-API v8.",
   "type": "module",
   "license": "MIT",
   "author": "Ivo von Putzer Reibegg <ivo.putzer@gmail.com> (https://github.com/ivoputzer)",
-  "homepage": "https://github.com/ivoputzer/mlx-array#readme",
+  "homepage": "https://github.com/ivoputzer/mlx-core#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ivoputzer/mlx-array.git"
+    "url": "git+https://github.com/ivoputzer/mlx-core.git"
   },
   "bugs": {
-    "url": "https://github.com/ivoputzer/mlx-array/issues"
+    "url": "https://github.com/ivoputzer/mlx-core/issues"
   },
   "os": [
     "darwin"

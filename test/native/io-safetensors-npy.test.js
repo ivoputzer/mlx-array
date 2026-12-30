@@ -17,7 +17,7 @@ import {
 
 describe('native Safetensors & NPY disk I/O round-trip and corrupt-file safety', { skip: !isMetalAvailable() }, () => {
   it('round-trips .npy files across float32, float16, int32, uint8, and transposed non-contiguous views', async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-array-npy-'))
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-core-npy-'))
     try {
       // 1. float32
       const f32Path = path.join(tmpDir, 'f32.npy')
@@ -65,7 +65,7 @@ describe('native Safetensors & NPY disk I/O round-trip and corrupt-file safety',
   })
 
   it('round-trips .safetensors with mixed dtypes, strided views, metadata, and using auto-disposal', async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-array-st-'))
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-core-st-'))
     const stFile = path.join(tmpDir, 'kv-cache.safetensors')
 
     try {
@@ -128,7 +128,7 @@ describe('native Safetensors & NPY disk I/O round-trip and corrupt-file safety',
   })
 
   it('rejects missing and corrupt .safetensors / .npy files cleanly with MLX_ERR_IO', async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-array-corrupt-'))
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'mlx-core-corrupt-'))
     try {
       // Missing files
       await assert.rejects(

@@ -57,7 +57,7 @@ async function runAutogradLoraExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 06: Pure-JS 4-Bit LoRA Fine-Tuning (valueAndGrad + compile + AdamW)')
+  console.log('mlx-core Example 06: Pure-JS 4-Bit LoRA Fine-Tuning (valueAndGrad + compile + AdamW)')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   const workDir = await mkdtemp(join(tmpdir(), 'mlx-lora-train-'))

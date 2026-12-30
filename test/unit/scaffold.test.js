@@ -7,7 +7,11 @@ const pkg = JSON.parse(await readFile(pkgUrl, 'utf8'))
 
 describe('package scaffold invariants', () => {
   it('enforces zero runtime dependencies and ESM module mode', () => {
-    assert.equal(pkg.name, 'mlx-array')
+    assert.equal(pkg.name, 'mlx-core')
+    assert.equal(pkg.version, '1.1.0')
+    assert.equal(pkg.homepage, 'https://github.com/ivoputzer/mlx-core#readme')
+    assert.equal(pkg.repository?.url, 'git+https://github.com/ivoputzer/mlx-core.git')
+    assert.equal(pkg.bugs?.url, 'https://github.com/ivoputzer/mlx-core/issues')
     assert.equal(pkg.type, 'module')
     assert.equal(pkg.license, 'MIT')
     assert.deepEqual(pkg.dependencies, {})
@@ -48,6 +52,8 @@ describe('package scaffold invariants', () => {
     assert.match(ciYaml, /npm run test:examples/)
     assert.match(ciYaml, /npm run fuzz/)
     assert.match(ciYaml, /if:\s*github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/)
+    assert.match(ciYaml, /environment:\s*\$\{\{\s*github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && 'npm' \|\| (?:''|null)\s*\}\}/)
+    assert.match(ciYaml, /npm publish --provenance --access public/)
     assert.match(ciYaml, /gh release upload edge \.\/mlx\.node \.\/default\.metallib --clobber/)
   })
 

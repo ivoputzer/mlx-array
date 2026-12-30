@@ -123,7 +123,7 @@ async function runVaeImageDecoderExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 07: Latent Image VAE Upsampler & 2D FFT Spectral Filter (PPM/BMP)')
+  console.log('mlx-core Example 07: Latent Image VAE Upsampler & 2D FFT Spectral Filter (PPM/BMP)')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   const customOutDir = process.argv[2] && !process.argv[2].startsWith('-') ? path.resolve(process.argv[2]) : null

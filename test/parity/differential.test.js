@@ -259,7 +259,7 @@ describe('v0.7 cross-engine differential numerical parity (NumPy & Python mlx.co
 
     const npySample = array(makeDeterministicFloat32(3 * 5, 60, 1.5), [3, 5])
     try {
-      await saveSafetensors(inputsPath, tensorsToSave, { suite: 'mlx-array-v0.7-parity' })
+      await saveSafetensors(inputsPath, tensorsToSave, { suite: 'mlx-core-parity' })
       await saveNpy(npyInputPath, npySample)
     } finally {
       npySample.dispose()

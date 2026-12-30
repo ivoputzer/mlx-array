@@ -72,7 +72,7 @@ export function printHardwareHeader (filterLabel = 'all') {
   const cpus = os.cpus()
   const cpuModel = cpus[0]?.model?.trim() || info.deviceName
   console.log('====================================================================================================')
-  console.log(`mlx-array v${version} — Apple Silicon Metal GPU Benchmark Suite`)
+  console.log(`mlx-core v${version} — Apple Silicon Metal GPU Benchmark Suite`)
   console.log('----------------------------------------------------------------------------------------------------')
   console.log(`Device:       ${info.deviceName} (${info.architecture})`)
   console.log(`CPU / Cores:  ${cpuModel} (${os.availableParallelism()} logical cores)`)

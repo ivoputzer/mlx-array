@@ -48,7 +48,7 @@ describe('native addon build & standalone linkage', () => {
   })
 
   it('packs strictly whitelisted runtime files in npm pack --dry-run', async () => {
-    const tmpCache = await mkdtemp('/tmp/mlx-array-npm-cache-')
+    const tmpCache = await mkdtemp('/tmp/mlx-core-npm-cache-')
     const npmCli = path.resolve(process.execPath, '..', '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
     const useBundledCa = process.allowedNodeEnvironmentFlags.has('--use-bundled-ca')
     const bin = existsSync(npmCli) ? process.execPath : 'npm'

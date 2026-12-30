@@ -54,7 +54,7 @@ async function runRagExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 01: Safetensors Mmap RAG & Non-Blocking Event Loop')
+  console.log('mlx-core Example 01: Safetensors Mmap RAG & Non-Blocking Event Loop')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   let tempDir

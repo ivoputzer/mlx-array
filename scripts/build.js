@@ -97,7 +97,7 @@ function collectCandidateDepsDirs (env) {
     }
   }
 
-  candidates.add(path.join(path.dirname(rootDir), 'mlx-array', '.build', '_deps'))
+  candidates.add(path.join(path.dirname(rootDir), 'mlx-core', '.build', '_deps'))
 
   return [...candidates]
 }
@@ -142,6 +142,11 @@ function inspectExistingCache () {
     return { isFreshConfigure: true, needsReconfigure: true, staleToolchain: false }
   }
   const cacheText = readFileSync(cachePath, 'utf8')
+
+  const homeMatch = cacheText.match(/^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$/m)
+  if (!homeMatch || homeMatch[1].trim() !== rootDir) {
+    return { isFreshConfigure: true, needsReconfigure: true, staleToolchain: true }
+  }
 
   const xcodePaths = cacheText.match(/\/Applications\/Xcode[^\s:;]*/g) || []
   for (const p of new Set(xcodePaths)) {

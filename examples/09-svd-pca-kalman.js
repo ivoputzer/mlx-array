@@ -46,7 +46,7 @@ function runSvdPcaSolverExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 09: SVD/PCA Embedding Compression (768 -> 128) & Cholesky Ridge Solver')
+  console.log('mlx-core Example 09: SVD/PCA Embedding Compression (768 -> 128) & Cholesky Ridge Solver')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   clearCache()

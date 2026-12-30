@@ -1,5 +1,5 @@
-#ifndef MLX_ARRAY_BRIDGE_H
-#define MLX_ARRAY_BRIDGE_H
+#ifndef MLX_CORE_BRIDGE_H
+#define MLX_CORE_BRIDGE_H
 
 #include <node_api.h>
 #include <limits.h>

@@ -22,7 +22,7 @@ export declare const ERR_CODES: Readonly<{
 export type MLXErrorCode = (typeof ERR_CODES)[keyof typeof ERR_CODES]
 
 /**
- * Typed error thrown by all `mlx-array` validation, GPU evaluation, and I/O operations.
+ * Typed error thrown by all `mlx-core` validation, GPU evaluation, and I/O operations.
  */
 export declare class MLXError extends Error {
   readonly code: MLXErrorCode | string

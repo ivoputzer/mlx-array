@@ -1,6 +1,6 @@
-# `mlx-array` Reference Manual
+# `mlx-core` Reference Manual
 
-Complete API and systems architecture reference for `mlx-array` (`v1.0.0`), covering all 176 public exports, 11 Apple Silicon Metal `DType`s, Unified Memory lifecycle primitives, and standardized `MLXError` codes.
+Complete API and systems architecture reference for `mlx-core` (`v1.1.0`), covering all 176 public exports, 11 Apple Silicon Metal `DType`s, Unified Memory lifecycle primitives, and standardized `MLXError` codes.
 
 ---
 

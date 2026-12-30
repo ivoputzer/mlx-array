@@ -70,7 +70,7 @@ Converts raw 8-bit Canvas/decoder pixel buffers (`[H * W * srcChannels]` `Uint8A
 
 ## 1D & 2D Convolutions, Transposed Convolutions & Spatial Upsampling
 
-MLX's native Metal convolution kernels operate in **channel-last** layout (`'NLC'` for 1D, `'NHWC'` for 2D). `mlx-array` supports **both** channel-last and PyTorch channel-first (`'NCL'`, `'NCHW'`) layouts transparently inside `tidy()`.
+MLX's native Metal convolution kernels operate in **channel-last** layout (`'NLC'` for 1D, `'NHWC'` for 2D). `mlx-core` supports **both** channel-last and PyTorch channel-first (`'NCL'`, `'NCHW'`) layouts transparently inside `tidy()`.
 
 ```ts
 function conv1d(input: MLXArray, weight: MLXArray, options?: Conv1dOptions): MLXArray
@@ -98,7 +98,7 @@ function upsampleNearest2d(input: MLXArray, options?: { scaleFactor?: number | r
 
 ## Spectral Audio DSP & 2D FFT
 
-Because JavaScript has no native `complex64` primitive, `mlx-array` splits complex frequency tensors at the C boundary into clean, `float32` `{ real, imag }` pairs (`ComplexSpectrumPair`) with **zero `complex64` exposure**.
+Because JavaScript has no native `complex64` primitive, `mlx-core` splits complex frequency tensors at the C boundary into clean, `float32` `{ real, imag }` pairs (`ComplexSpectrumPair`) with **zero `complex64` exposure**.
 
 ### `ComplexSpectrumPair`, `rfft`, `rfftMagnitude`, `irfft`, `fft2`, `ifft2`
 

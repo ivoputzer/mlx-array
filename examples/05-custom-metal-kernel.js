@@ -38,7 +38,7 @@ function runCustomMetalKernelExample () {
   }
 
   const info = deviceInfo()
-  console.log('mlx-array Example 05: Inline Custom Apple Metal Shading Language (MSL) Kernel')
+  console.log('mlx-core Example 05: Inline Custom Apple Metal Shading Language (MSL) Kernel')
   console.log(`Device: ${info.deviceName} (${info.architecture}), Unified RAM: ${formatBytes(info.memorySize)}`)
 
   clearCache()

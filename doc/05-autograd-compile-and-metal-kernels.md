@@ -1,6 +1,6 @@
 # 05 — Autograd, Parameter Trees, `compile()` & Custom Metal Kernels
 
-`mlx-array` bridges MLX's functional automatic differentiation and graph compiler across the C11 / N-API boundary using a recursive-mutex C closure trampoline (`g_eval_mutex`) that preserves JavaScript exception identity across C++ stack unwinding and protects V8 thread affinity even when `evalAsync` detaches traced graphs off-thread.
+`mlx-core` bridges MLX's functional automatic differentiation and graph compiler across the C11 / N-API boundary using a recursive-mutex C closure trampoline (`g_eval_mutex`) that preserves JavaScript exception identity across C++ stack unwinding and protects V8 thread affinity even when `evalAsync` detaches traced graphs off-thread.
 
 ---
 

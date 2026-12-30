@@ -1,6 +1,6 @@
-# mlx-array Benchmark Suite
+# mlx-core Benchmark Suite
 
-Reproducible Apple Silicon Metal GPU & Unified Memory benchmarks for `mlx-array`, covering dense/quantized GEMM, 100k-document RAG retrieval, zero-copy 16 KB page-aligned buffer ingest, 8B-scale GQA Transformer decode & causal prefill, Whisper audio STFT, 2D complex FFT, VAE spatial decoding, `compile()` autograd graph fusion, and inline custom Metal Shading Language (`fastMetalKernel`) shaders.
+Reproducible Apple Silicon Metal GPU & Unified Memory benchmarks for `mlx-core`, covering dense/quantized GEMM, 100k-document RAG retrieval, zero-copy 16 KB page-aligned buffer ingest, 8B-scale GQA Transformer decode & causal prefill, Whisper audio STFT, 2D complex FFT, VAE spatial decoding, `compile()` autograd graph fusion, and inline custom Metal Shading Language (`fastMetalKernel`) shaders.
 
 ## Running Benchmarks
 
@@ -31,7 +31,7 @@ node bench/05-compile-autograd-metal.js
 ## Reference Measurements — Apple M4 Pro (24 GB Unified RAM)
 
 - **Hardware**: Apple M4 Pro (`applegpu_g16s`, 12 logical CPU cores, 24 GB Unified Memory)
-- **OS / Runtime**: macOS (`Darwin 25.6.0`, `darwin-arm64`) | Node.js `v26.15.0` | `mlx-array v0.8.0`
+- **OS / Runtime**: macOS (`Darwin 25.6.0`, `darwin-arm64`) | Node.js `v26.15.0` | `mlx-core v0.8.0`
 
 ### 01. GEMM & Quantized Matmul (`bench/01-matmul-tflops.js`)
 

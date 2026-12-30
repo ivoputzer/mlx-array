@@ -1,6 +1,6 @@
 # 01 — Architecture & Unified Memory Lifecycle
 
-`mlx-array` links Apple's `mlx` + `mlx-c` (`v0.8.0`) statically into a single C11 N-API v8 binary (`mlx.node`) paired with a colocated Metal shader library (`default.metallib`). On Apple Silicon (`M1`–`M5`), CPU and GPU cores share the same physical **Unified Memory** pool, eliminating PCIe host-to-device copies.
+`mlx-core` links Apple's `mlx` + `mlx-c` (`v0.8.0`) statically into a single C11 N-API v8 binary (`mlx.node`) paired with a colocated Metal shader library (`default.metallib`). On Apple Silicon (`M1`–`M5`), CPU and GPU cores share the same physical **Unified Memory** pool, eliminating PCIe host-to-device copies.
 
 ---
 
@@ -12,7 +12,7 @@
 const version: string
 ```
 
-Exact package version string compiled into `mlx.node` and re-exported by `index.js` (e.g. `'1.0.0'`). Importing `mlx-array` and reading `version` does **not** initialize a Metal device.
+Exact package version string compiled into `mlx.node` and re-exported by `index.js` (e.g. `'1.1.0'`). Importing `mlx-core` and reading `version` does **not** initialize a Metal device.
 
 ### `isMetalAvailable()`
 
@@ -55,7 +55,7 @@ Every `MLXArray` wraps a ref-counted native `mlx_array` handle pointing to a 1D 
 
 ## Lazy Computation Graphs, `evalSync`, and `evalAsync`
 
-Tensor operations in `mlx-array` are **lazy**. Calling `const y = silu(matmul(x, w))` builds a lightweight DAG in C++ without launching Metal shaders yet. That lets MLX fuse chains of elementwise ops and avoid materializing intermediate buffers.
+Tensor operations in `mlx-core` are **lazy**. Calling `const y = silu(matmul(x, w))` builds a lightweight DAG in C++ without launching Metal shaders yet. That lets MLX fuse chains of elementwise ops and avoid materializing intermediate buffers.
 
 Execution occurs when you explicitly evaluate or read a tensor:
 
@@ -92,7 +92,7 @@ function evalAsync(...args: Array<MLXArray | MLXArray[] | EvalAsyncOptions>): Pr
 
 ## Deterministic Handle Lifecycle: `MLXResource`, `MLXArray`, `using`, `tidy`, `asyncTidy`
 
-V8's garbage collector only sees a small JS wrapper object per `MLXArray` (though `mlx-array` also reports `nbytes` via `napi_adjust_external_memory`). Relying solely on GC for gigabyte-scale GPU tensors causes unpredictable memory spikes. `mlx-array` provides three complementary deterministic cleanup mechanisms:
+V8's garbage collector only sees a small JS wrapper object per `MLXArray` (though `mlx-core` also reports `nbytes` via `napi_adjust_external_memory`). Relying solely on GC for gigabyte-scale GPU tensors causes unpredictable memory spikes. `mlx-core` provides three complementary deterministic cleanup mechanisms:
 
 ### `MLXResource` & `MLXArray` Lifecycle API
 

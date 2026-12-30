@@ -675,7 +675,7 @@ static napi_value Export_EvalAsync(napi_env env, napi_callback_info info) {
   if (!QueueCallbackAsyncWork(
         env,
         args[1],
-        "mlx-array:evalAsync",
+        "mlx-core:evalAsync",
         Execute_EvalAsync,
         Complete_EvalAsync,
         w,
@@ -1812,7 +1812,7 @@ static napi_value Export_FromBufferZeroCopy(napi_env env, napi_callback_info inf
     ZeroCopyPin *pin = (ZeroCopyPin *)calloc(1, sizeof(ZeroCopyPin));
     if (pin != NULL) {
       napi_value res_name;
-      napi_create_string_utf8(env, "mlx-array:zeroCopyPin", NAPI_AUTO_LENGTH, &res_name);
+      napi_create_string_utf8(env, "mlx-core:zeroCopyPin", NAPI_AUTO_LENGTH, &res_name);
       if (napi_create_reference(env, arraybuffer, 1, &pin->buffer_ref) == napi_ok &&
           napi_create_threadsafe_function(env, NULL, NULL, res_name, 0, 1, NULL, NULL, NULL, V8_ReleaseZeroCopyPin, &pin->tsfn) == napi_ok) {
         // Unref TSFN so an alive zero-copy tensor never blocks Node process exit
@@ -2205,7 +2205,7 @@ static napi_value Export_SaveNpy(napi_env env, napi_callback_info info) {
   if (!QueueCallbackAsyncWork(
         env,
         args[2],
-        "mlx-array:saveNpy",
+        "mlx-core:saveNpy",
         Execute_NpyIO,
         Complete_NpyIO,
         w,
@@ -2248,7 +2248,7 @@ static napi_value Export_LoadNpy(napi_env env, napi_callback_info info) {
   if (!QueueCallbackAsyncWork(
         env,
         args[1],
-        "mlx-array:loadNpy",
+        "mlx-core:loadNpy",
         Execute_NpyIO,
         Complete_NpyIO,
         w,
@@ -2544,7 +2544,7 @@ static napi_value Export_SaveSafetensors(napi_env env, napi_callback_info info) 
   if (!QueueCallbackAsyncWork(
         env,
         args[5],
-        "mlx-array:saveSafetensors",
+        "mlx-core:saveSafetensors",
         Execute_SafetensorsIO,
         Complete_SafetensorsIO,
         w,
@@ -2592,7 +2592,7 @@ static napi_value Export_LoadSafetensors(napi_env env, napi_callback_info info) 
   if (!QueueCallbackAsyncWork(
         env,
         args[1],
-        "mlx-array:loadSafetensors",
+        "mlx-core:loadSafetensors",
         Execute_SafetensorsIO,
         Complete_SafetensorsIO,
         w,

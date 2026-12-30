@@ -1,6 +1,6 @@
-# mlx-array Examples
+# mlx-core Examples
 
-Zero-dependency, runnable Apple Silicon Metal GPU showcases built on `mlx-array`. Every example checks `isMetalAvailable()` gracefully, runs inside `tidy()` / `asyncTidy()`, asserts internal numerical & format invariants via `node:assert/strict`, and verifies `0 B` active Unified Memory leaked after `clearCache()`.
+Zero-dependency, runnable Apple Silicon Metal GPU showcases built on `mlx-core`. Every example checks `isMetalAvailable()` gracefully, runs inside `tidy()` / `asyncTidy()`, asserts internal numerical & format invariants via `node:assert/strict`, and verifies `0 B` active Unified Memory leaked after `clearCache()`.
 
 Run all 9 examples end-to-end as an automated integration suite via:
 
@@ -11,7 +11,7 @@ npm run test:examples
 ## Requirements
 
 - Apple Silicon Mac with Metal GPU support
-- Built `mlx-array` native addon in the repo root (`mlx.node` + `default.metallib`)
+- Built `mlx-core` native addon in the repo root (`mlx.node` + `default.metallib`)
 - Node.js `>= 24.0.0` with ESM and Explicit Resource Management (`using`) support
 
 ## Examples (`01`–`09`)
